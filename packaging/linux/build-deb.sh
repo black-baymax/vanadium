@@ -28,6 +28,7 @@ esac
 DEB_VERSION="${RAW_VERSION//-/\~}"
 DEB_VERSION="${DEB_VERSION%%+*}"
 
+APP_ID="io.github.black_baymax.vanadium"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -38,28 +39,59 @@ mkdir -p \
   "$PKG_ROOT/opt/vanadium" \
   "$PKG_ROOT/usr/bin" \
   "$PKG_ROOT/usr/share/applications" \
-  "$PKG_ROOT/usr/share/icons/hicolor/scalable/apps"
+  "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps" \
+  "$PKG_ROOT/usr/share/icons/hicolor/scalable/apps" \
+  "$PKG_ROOT/usr/share/metainfo"
 
 cp -R "${STAGE_DIR%/}/." "$PKG_ROOT/opt/vanadium/"
-chmod 0755 "$PKG_ROOT/opt/vanadium/Vanadium" 2>/dev/null || true
-chmod 0755 "$PKG_ROOT/opt/vanadium/Vanadium.Updater" 2>/dev/null || true
-
-if [ -d "$PKG_ROOT/opt/vanadium/bin" ]; then
-  while IFS= read -r -d '' file; do
-    case "$file" in
-      *.dat|*.mmdb|*.metadb|*.srs|*.json|*.txt|*.yaml|*.yml|*.exe|*.dll|*.so|*.dylib)
-        chmod 0644 "$file"
-        ;;
-      *)
-        chmod 0755 "$file"
-        ;;
-    esac
-  done < <(find "$PKG_ROOT/opt/vanadium/bin" -type f -print0)
-fi
+find "$PKG_ROOT/opt/vanadium" -type d -exec chmod 0755 {} +
+while IFS= read -r -d '' file; do
+  case "$file" in
+    *.dll|*.pdb|*.json|*.xml|*.a|*.dat|*.mmdb|*.metadb|*.srs|*.txt|*.yaml|*.yml|*.exe|*.dylib|*.config|*.deps|*.png|*.svg|*.ico|*.icns)
+      chmod 0644 "$file"
+      ;;
+    *.so|*.so.*)
+      chmod 0755 "$file"
+      ;;
+    "$PKG_ROOT/opt/vanadium/Vanadium"|"$PKG_ROOT/opt/vanadium/Vanadium.Updater"|"$PKG_ROOT/opt/vanadium/createdump")
+      chmod 0755 "$file"
+      ;;
+    "$PKG_ROOT/opt/vanadium/bin/"*)
+      chmod 0755 "$file"
+      ;;
+    *)
+      chmod a+rX "$file"
+      ;;
+  esac
+done < <(find "$PKG_ROOT/opt/vanadium" -type f -print0)
 
 ln -sf /opt/vanadium/Vanadium "$PKG_ROOT/usr/bin/vanadium"
-install -m 0644 "$SCRIPT_DIR/vanadium.desktop" "$PKG_ROOT/usr/share/applications/vanadium.desktop"
+install -m 0644 "$SCRIPT_DIR/${APP_ID}.desktop" "$PKG_ROOT/usr/share/applications/${APP_ID}.desktop"
+install -m 0644 "$SCRIPT_DIR/vanadium.png" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/vanadium.png"
 install -m 0644 "$SCRIPT_DIR/vanadium.svg" "$PKG_ROOT/usr/share/icons/hicolor/scalable/apps/vanadium.svg"
+
+APPSTREAM_VERSION="$RAW_VERSION"
+RELEASE_TYPE="stable"
+if [[ "$RAW_VERSION" == *-* ]]; then
+  RELEASE_TYPE="development"
+  APPSTREAM_VERSION="${RAW_VERSION//-/\~}"
+fi
+RELEASE_DATE="$(date -u +%Y-%m-%d)"
+python3 - "$SCRIPT_DIR/${APP_ID}.appdata.xml" "$PKG_ROOT/usr/share/metainfo/${APP_ID}.appdata.xml" "$APPSTREAM_VERSION" "$RELEASE_DATE" "$RELEASE_TYPE" <<'PY'
+import re, sys
+from pathlib import Path
+
+src, dst, ver, dt, rtype = sys.argv[1:6]
+text = Path(src).read_text(encoding="utf-8")
+text = re.sub(
+    r"<release\b[^>]*/>",
+    f'<release version="{ver}" type="{rtype}" date="{dt}" />',
+    text,
+    count=1,
+)
+Path(dst).write_text(text, encoding="utf-8")
+PY
+chmod 0644 "$PKG_ROOT/usr/share/metainfo/${APP_ID}.appdata.xml"
 
 INSTALLED_SIZE="$(du -ks "$PKG_ROOT" | awk '{print $1}')"
 

@@ -6,6 +6,6 @@ Comment=Native CUI desktop proxy client powered by v2rayN ServiceLib
 Exec=/opt/vanadium/Vanadium %U
 Icon=vanadium
 Terminal=false
-Categories=Network;Utility;
+Categories=Network;
 StartupNotify=true
 StartupWMClass=Vanadium

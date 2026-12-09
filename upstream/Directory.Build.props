@@ -5,5 +5,7 @@
     <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
     <IsAot Condition="'$(IsAot)' == ''">false</IsAot>
     <MinVerSkip>true</MinVerSkip>
+    <!-- Suppress obsolete-API warnings (CS0618) from vendored v2rayN legacy config migration code while keeping src/ and tests/ warnings intact -->
+    <NoWarn>$(NoWarn);CS0618</NoWarn>
   </PropertyGroup>
 </Project>

@@ -65,13 +65,15 @@ jobs:
             platform: linux
             arch: arm64
             variant: lite
+          # Cross-publish osx-arm64 on Intel macOS runners (consistent with win-arm64 on windows-latest
+          # and linux-arm64 on ubuntu-latest) to avoid GitHub Actions macOS ARM64 runner-acquisition timeouts.
           - rid: osx-arm64
-            os: macos-latest
+            os: macos-15-intel
             platform: macos
             arch: arm64
             variant: full
           - rid: osx-arm64
-            os: macos-latest
+            os: macos-15-intel
             platform: macos
             arch: arm64
             variant: lite
@@ -80,12 +82,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -289,7 +291,7 @@ jobs:
             "out/packages/Vanadium-${VERSION}-macos-${ARCH}-${VARIANT}.dmg"
 
       - name: Upload built artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.rid }}-${{ matrix.variant }}
           path: out/packages/*
@@ -304,10 +306,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all package artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -375,7 +377,7 @@ jobs:
           PY
 
       - name: Upload bundled release archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ steps.meta.outputs.version }}
           path: release-assets/*
