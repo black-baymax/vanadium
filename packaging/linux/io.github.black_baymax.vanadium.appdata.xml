@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.black_baymax.vanadium</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Vanadium</name>
+  <summary>Native CUI desktop proxy client powered by v2rayN ServiceLib</summary>
+  <developer id="io.github.black_baymax">
+    <name>black-baymax</name>
+  </developer>
+  <description>
+    <p>
+      Vanadium is a fast, lightweight native desktop proxy client built with
+      .NET 10 and CUI over v2rayN ServiceLib.
+    </p>
+    <p>
+      It provides a single-window workspace with OKLab themes, glass cards,
+      subscriptions, routing and DNS configuration, TUN mode, system proxy
+      management, live logs, and connection telemetry.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.black_baymax.vanadium.desktop</launchable>
+  <url type="homepage">https://black-baymax.github.io/vanadium/</url>
+  <url type="bugtracker">https://github.com/black-baymax/vanadium/issues</url>
+  <url type="vcs-browser">https://github.com/black-baymax/vanadium</url>
+  <provides>
+    <binary>Vanadium</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-09" />
+  </releases>
+</component>
