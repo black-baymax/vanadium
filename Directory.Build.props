@@ -1,0 +1,30 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <Authors>black-baymax</Authors>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/black-baymax/vanadium</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+
+    <!-- SemVer via MinVer (git tags v*.*) -->
+    <MinVerTagPrefix>v</MinVerTagPrefix>
+    <MinVerDefaultPreReleaseIdentifiers>alpha.0</MinVerDefaultPreReleaseIdentifiers>
+    <MinVerVerbosity>minimal</MinVerVerbosity>
+
+    <!-- Release identity defaults (overridden by CI / packaging scripts) -->
+    <VanadiumVariant Condition="'$(VanadiumVariant)' == ''">lite</VanadiumVariant>
+    <VanadiumInstallKind Condition="'$(VanadiumInstallKind)' == ''">portable</VanadiumInstallKind>
+    <VanadiumCommit Condition="'$(VanadiumCommit)' == ''">dev</VanadiumCommit>
+    <VanadiumBuildDate Condition="'$(VanadiumBuildDate)' == ''">$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))</VanadiumBuildDate>
+    <VanadiumRid Condition="'$(VanadiumRid)' == '' and '$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</VanadiumRid>
+    <VanadiumRid Condition="'$(VanadiumRid)' == ''">$([System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier)</VanadiumRid>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+</Project>

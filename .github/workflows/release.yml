@@ -1,0 +1,403 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'SemVer release tag to build & publish (e.g., v0.1.0 or v0.1.0-rc.1)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      publish_release:
+        description: 'Create or update GitHub Release with all built binaries and checksums'
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-${{ inputs.release_tag }}
+  cancel-in-progress: true
+
+jobs:
+  build-packages:
+    name: Package (${{ matrix.rid }} / ${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            variant: full
+          - rid: win-x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            variant: lite
+          - rid: win-arm64
+            os: windows-latest
+            platform: windows
+            arch: arm64
+            variant: full
+          - rid: win-arm64
+            os: windows-latest
+            platform: windows
+            arch: arm64
+            variant: lite
+          - rid: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            variant: full
+          - rid: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            variant: lite
+          - rid: linux-arm64
+            os: ubuntu-latest
+            platform: linux
+            arch: arm64
+            variant: full
+          - rid: linux-arm64
+            os: ubuntu-latest
+            platform: linux
+            arch: arm64
+            variant: lite
+          - rid: osx-arm64
+            os: macos-latest
+            platform: macos
+            arch: arm64
+            variant: full
+          - rid: osx-arm64
+            os: macos-latest
+            platform: macos
+            arch: arm64
+            variant: lite
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]] || [[ "$TAG" != v* ]]; then
+            echo "Error: release_tag must be a SemVer tag starting with 'v' (got '$TAG')." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          COMMIT="${GITHUB_SHA::8}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish standalone updater
+        shell: bash
+        run: |
+          dotnet publish src/Vanadium.Updater/Vanadium.Updater.csproj \
+            -c Release \
+            -r "${{ matrix.rid }}" \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:VanadiumCommit="${{ steps.meta.outputs.commit }}" \
+            -p:VanadiumBuildDate="${{ steps.meta.outputs.build_date }}" \
+            -p:MinVerVersionOverride="${{ steps.meta.outputs.version }}" \
+            -o out/updater
+
+      - name: Bundle core binaries (Full variant)
+        if: matrix.variant == 'full'
+        shell: bash
+        run: bash packaging/bundle-cores.sh "${{ matrix.rid }}" out/cores
+
+      - name: Package Windows artifacts (portable zip + InnoSetup installer)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.meta.outputs.version }}"
+          $rid = "${{ matrix.rid }}"
+          $arch = "${{ matrix.arch }}"
+          $variant = "${{ matrix.variant }}"
+          $commit = "${{ steps.meta.outputs.commit }}"
+          $buildDate = "${{ steps.meta.outputs.build_date }}"
+
+          New-Item -ItemType Directory -Force -Path "out/packages" | Out-Null
+
+          function Build-Stage([string]$installKind, [string]$stageDir) {
+            if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+            dotnet publish src/Vanadium.App/Vanadium.App.csproj `
+              -c Release `
+              -r $rid `
+              --self-contained true `
+              -p:VanadiumVariant="$variant" `
+              -p:VanadiumInstallKind="$installKind" `
+              -p:VanadiumCommit="$commit" `
+              -p:VanadiumBuildDate="$buildDate" `
+              -p:VanadiumRid="$rid" `
+              -p:MinVerVersionOverride="$version" `
+              -o $stageDir
+            if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $installKind" }
+
+            Copy-Item "out/updater/Vanadium.Updater.exe" "$stageDir/Vanadium.Updater.exe" -Force
+            if ($variant -eq "full") {
+              Copy-Item "out/cores/bin" "$stageDir/bin" -Recurse -Force
+            }
+          }
+
+          # 1. Portable Zip
+          $portableStage = "out/stage-portable"
+          Build-Stage "portable" $portableStage
+          $zipPath = "out/packages/Vanadium-$version-windows-$arch-$variant-portable.zip"
+          Compress-Archive -Path "$portableStage/*" -DestinationPath $zipPath -Force
+
+          # 2. InnoSetup Installer
+          $setupStage = (Resolve-Path ".").Path + "\out\stage-setup"
+          Build-Stage "windows-setup" $setupStage
+          $outPackages = (Resolve-Path "out/packages").Path
+          $setupBase = "Vanadium-$version-windows-$arch-$variant-setup"
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DArch=$arch" `
+            "/DVariant=$variant" `
+            "/DSourceDir=$setupStage" `
+            "/DOutputDir=$outPackages" `
+            "/DOutputBaseFilename=$setupBase" `
+            "packaging\windows\Vanadium.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Package Linux artifacts (tar.gz + deb + AppImage)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          RID="${{ matrix.rid }}"
+          ARCH="${{ matrix.arch }}"
+          VARIANT="${{ matrix.variant }}"
+          COMMIT="${{ steps.meta.outputs.commit }}"
+          BUILD_DATE="${{ steps.meta.outputs.build_date }}"
+
+          mkdir -p out/packages
+
+          build_stage() {
+            local kind="$1"
+            local stage="$2"
+            rm -rf "$stage"
+            dotnet publish src/Vanadium.App/Vanadium.App.csproj \
+              -c Release \
+              -r "$RID" \
+              --self-contained true \
+              -p:VanadiumVariant="$VARIANT" \
+              -p:VanadiumInstallKind="$kind" \
+              -p:VanadiumCommit="$COMMIT" \
+              -p:VanadiumBuildDate="$BUILD_DATE" \
+              -p:VanadiumRid="$RID" \
+              -p:MinVerVersionOverride="$VERSION" \
+              -o "$stage"
+            cp out/updater/Vanadium.Updater "$stage/Vanadium.Updater"
+            chmod +x "$stage/Vanadium" "$stage/Vanadium.Updater"
+            if [ "$VARIANT" = "full" ]; then
+              cp -R out/cores/bin "$stage/bin"
+            fi
+          }
+
+          # 1. Portable tar.gz
+          build_stage "portable" "out/stage-portable"
+          tar -C out/stage-portable -czf "out/packages/Vanadium-${VERSION}-linux-${ARCH}-${VARIANT}.tar.gz" .
+
+          # 2. Debian .deb
+          build_stage "linux-deb" "out/stage-deb"
+          bash packaging/linux/build-deb.sh "out/stage-deb" "$VERSION" "$ARCH" \
+            "out/packages/Vanadium-${VERSION}-linux-${ARCH}-${VARIANT}.deb"
+
+          # 3. AppImage
+          build_stage "linux-appimage" "out/stage-appimage"
+          bash packaging/linux/build-appimage.sh "out/stage-appimage" "$VERSION" "$ARCH" \
+            "out/packages/Vanadium-${VERSION}-linux-${ARCH}-${VARIANT}.AppImage"
+
+      - name: Package macOS artifacts (tar.gz + dmg)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          RID="${{ matrix.rid }}"
+          ARCH="${{ matrix.arch }}"
+          VARIANT="${{ matrix.variant }}"
+          COMMIT="${{ steps.meta.outputs.commit }}"
+          BUILD_DATE="${{ steps.meta.outputs.build_date }}"
+
+          mkdir -p out/packages
+
+          build_stage() {
+            local kind="$1"
+            local stage="$2"
+            rm -rf "$stage"
+            dotnet publish src/Vanadium.App/Vanadium.App.csproj \
+              -c Release \
+              -r "$RID" \
+              --self-contained true \
+              -p:VanadiumVariant="$VARIANT" \
+              -p:VanadiumInstallKind="$kind" \
+              -p:VanadiumCommit="$COMMIT" \
+              -p:VanadiumBuildDate="$BUILD_DATE" \
+              -p:VanadiumRid="$RID" \
+              -p:MinVerVersionOverride="$VERSION" \
+              -o "$stage"
+            cp out/updater/Vanadium.Updater "$stage/Vanadium.Updater"
+            chmod +x "$stage/Vanadium" "$stage/Vanadium.Updater"
+            if [ "$VARIANT" = "full" ]; then
+              cp -R out/cores/bin "$stage/bin"
+            fi
+          }
+
+          # 1. Portable tar.gz
+          build_stage "portable" "out/stage-portable"
+          tar -C out/stage-portable -czf "out/packages/Vanadium-${VERSION}-macos-${ARCH}-${VARIANT}.tar.gz" .
+
+          # 2. macOS .dmg
+          build_stage "macos-dmg" "out/stage-dmg"
+          bash packaging/macos/build-dmg.sh "out/stage-dmg" "$VERSION" \
+            "out/packages/Vanadium-${VERSION}-macos-${ARCH}-${VARIANT}.dmg"
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.rid }}-${{ matrix.variant }}
+          path: out/packages/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Finalize Checksums & GitHub Release
+    needs: build-packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]] || [[ "$TAG" != v* ]]; then
+            echo "Error: release_tag must be a SemVer tag starting with 'v' (got '$TAG')." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          IS_PRE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256SUMS.txt and release-manifest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum Vanadium-* > SHA256SUMS.txt
+
+          TAG="${{ steps.meta.outputs.tag }}" \
+          VERSION="${{ steps.meta.outputs.version }}" \
+          PRERELEASE="${{ steps.meta.outputs.prerelease }}" \
+          COMMIT="${GITHUB_SHA::8}" \
+          python3 - <<'PY'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+
+          assets = []
+          for name in sorted(os.listdir(".")):
+              if name in ("SHA256SUMS.txt", "release-manifest.json"):
+                  continue
+              if not os.path.isfile(name):
+                  continue
+              h = hashlib.sha256()
+              with open(name, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              assets.append({
+                  "name": name,
+                  "sizeBytes": os.path.getsize(name),
+                  "sha256": h.hexdigest(),
+              })
+
+          manifest = {
+              "tag": os.environ["TAG"],
+              "version": os.environ["VERSION"],
+              "commit": os.environ["COMMIT"],
+              "prerelease": os.environ["PRERELEASE"] == "true",
+              "builtAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          with open("release-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Upload bundled release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ steps.meta.outputs.version }}
+          path: release-assets/*
+
+      - name: Create or update GitHub Release
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Vanadium $TAG" \
+              --generate-notes \
+              $PRE_FLAG
+          fi

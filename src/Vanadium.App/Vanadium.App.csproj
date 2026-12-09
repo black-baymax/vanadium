@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Vanadium</AssemblyName>
+    <RootNamespace>Vanadium.App</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CETCompat>false</CETCompat>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">
+    <ApplicationManifest>..\..\packaging\windows\app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\packaging\windows\vanadium.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' and $(RuntimeIdentifier.StartsWith('win-'))">
+    <ApplicationManifest>..\..\packaging\windows\app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\packaging\windows\vanadium.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="VanadiumVariant" Value="$(VanadiumVariant)" />
+    <AssemblyMetadata Include="VanadiumInstallKind" Value="$(VanadiumInstallKind)" />
+    <AssemblyMetadata Include="VanadiumCommit" Value="$(VanadiumCommit)" />
+    <AssemblyMetadata Include="VanadiumBuildDate" Value="$(VanadiumBuildDate)" />
+    <AssemblyMetadata Include="VanadiumRid" Value="$(VanadiumRid)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CuiSharp" />
+    <PackageReference Include="MinVer" PrivateAssets="all" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\upstream\ServiceLib\ServiceLib.csproj" />
+    <ProjectReference Include="..\..\upstream\GlobalHotKeys\GlobalHotKeys.csproj" />
+  </ItemGroup>
+</Project>

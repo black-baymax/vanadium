@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vanadium
+GenericName=Proxy Client
+Comment=Native CUI desktop proxy client powered by v2rayN ServiceLib
+Exec=/opt/vanadium/Vanadium %U
+Icon=vanadium
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true
+StartupWMClass=Vanadium

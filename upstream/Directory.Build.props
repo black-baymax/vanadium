@@ -1,0 +1,9 @@
+<Project>
+  <Import Project="../Directory.Build.props" />
+  <PropertyGroup>
+    <Nullable>annotations</Nullable>
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+    <IsAot Condition="'$(IsAot)' == ''">false</IsAot>
+    <MinVerSkip>true</MinVerSkip>
+  </PropertyGroup>
+</Project>

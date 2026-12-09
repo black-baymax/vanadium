@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Vanadium.Updater</AssemblyName>
+    <RootNamespace>Vanadium.Updater</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="VanadiumCommit" Value="$(VanadiumCommit)" />
+    <AssemblyMetadata Include="VanadiumBuildDate" Value="$(VanadiumBuildDate)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MinVer" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
