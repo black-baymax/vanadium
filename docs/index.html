@@ -21,23 +21,39 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
 
   <script>
     (function () {
+      var root = document.documentElement;
       try {
         var saved = localStorage.getItem('vanadium-landing-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         var theme = saved || (prefersDark ? 'dark' : 'light');
-        document.documentElement.setAttribute('data-theme', theme);
+        root.setAttribute('data-theme', theme);
       } catch (e) {
-        document.documentElement.setAttribute('data-theme', 'light');
+        root.setAttribute('data-theme', 'light');
+      }
+      var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reducedMotion) {
+        root.classList.add('has-reveal');
       }
     })();
   </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="ambient-stage" aria-hidden="true">
+    <video id="bg-video-light" class="ambient-video ambient-video-light" autoplay muted loop playsinline preload="metadata" poster="assets/vanadium-bg-light-poster.webp">
+      <source src="assets/vanadium-bg-light.mp4" type="video/mp4" />
+    </video>
+    <video id="bg-video-dark" class="ambient-video ambient-video-dark" autoplay muted loop playsinline preload="metadata" poster="assets/vanadium-bg-dark-poster.webp">
+      <source src="assets/vanadium-bg-dark.mp4" type="video/mp4" />
+    </video>
+    <div class="ambient-vignette"></div>
+    <div class="ambient-grain"></div>
+  </div>
+
   <header id="site-header" class="site-header">
     <div class="container header-inner">
       <a id="brand-link" href="#top" class="brand" aria-label="Vanadium Home">
@@ -45,31 +61,33 @@
         <span class="brand-name">Vanadium</span>
       </a>
 
-      <nav class="site-nav" aria-label="Primary Navigation">
-        <a id="nav-features" href="#features" class="nav-link">Features</a>
-        <a id="nav-download" href="#download" class="nav-link">Download</a>
-        <a id="nav-architecture" href="#architecture" class="nav-link">Architecture</a>
-        <a id="nav-github" href="https://github.com/black-baymax/vanadium" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
-      </nav>
+      <div class="nav-pill">
+        <nav class="site-nav" aria-label="Primary Navigation">
+          <a id="nav-features" href="#features" class="nav-link">Features</a>
+          <a id="nav-download" href="#download" class="nav-link">Download</a>
+          <a id="nav-architecture" href="#architecture" class="nav-link">Architecture</a>
+          <a id="nav-github" href="https://github.com/black-baymax/vanadium" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
+        </nav>
 
-      <div class="header-actions">
-        <button id="theme-toggle" type="button" class="icon-toggle" aria-label="Toggle color theme" aria-pressed="false" title="Toggle light or dark theme">
-          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2"></path>
-            <path d="M12 20v2"></path>
-            <path d="m4.93 4.93 1.41 1.41"></path>
-            <path d="m17.66 17.66 1.41 1.41"></path>
-            <path d="M2 12h2"></path>
-            <path d="M20 12h2"></path>
-            <path d="m6.34 17.66-1.41 1.41"></path>
-            <path d="m19.07 4.93-1.41 1.41"></path>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
-          </svg>
-        </button>
-        <a id="header-download-cta" href="#download" class="btn btn-primary btn-sm">Download</a>
+        <div class="header-actions">
+          <button id="theme-toggle" type="button" class="icon-toggle" aria-label="Toggle color theme" aria-pressed="false" title="Toggle light or dark theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2"></path>
+              <path d="M12 20v2"></path>
+              <path d="m4.93 4.93 1.41 1.41"></path>
+              <path d="m17.66 17.66 1.41 1.41"></path>
+              <path d="M2 12h2"></path>
+              <path d="M20 12h2"></path>
+              <path d="m6.34 17.66-1.41 1.41"></path>
+              <path d="m19.07 4.93-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+          <a id="header-download-cta" href="#download" class="btn btn-primary btn-sm">Download</a>
+        </div>
       </div>
     </div>
   </header>
@@ -77,12 +95,12 @@
   <main id="top">
     <section id="hero" class="hero">
       <div class="container hero-content">
-        <h1 class="hero-title">Native proxy control without the web-stack weight.</h1>
-        <p class="hero-subtitle">
+        <h1 class="hero-title" data-reveal style="--reveal-delay: 60ms;">Native proxy control without the web-stack weight.</h1>
+        <p class="hero-subtitle" data-reveal style="--reveal-delay: 180ms;">
           Vanadium pairs a crisp immediate-mode CUI desktop interface with v2rayN’s proven ServiceLib backend — delivering Xray, sing-box, TUN mode, and live telemetry on Windows, Linux, and macOS.
         </p>
 
-        <div class="hero-actions">
+        <div class="hero-actions" data-reveal style="--reveal-delay: 280ms;">
           <a id="hero-download-btn" href="#download" class="btn btn-primary btn-lg">
             <span>Download Vanadium</span>
           </a>
@@ -91,7 +109,7 @@
           </a>
         </div>
 
-        <p class="hero-meta">
+        <p class="hero-meta" data-reveal style="--reveal-delay: 360ms;">
           <span id="hero-version-tag">v0.1.0</span>
           <span aria-hidden="true">·</span>
           <span>.NET 10 &amp; C99 Native UI</span>
@@ -99,7 +117,7 @@
           <span>GPL-3.0 Open Source</span>
         </p>
 
-        <figure id="hero-preview" class="showcase-frame">
+        <figure id="hero-preview" class="showcase-frame" data-reveal style="--reveal-delay: 440ms;">
           <img
             src="assets/screenshot.webp"
             alt="Vanadium desktop client interface showing server list, latency badges, protocol filters, live log drawer, and status footer"
@@ -113,7 +131,7 @@
 
     <section id="features" class="section section-tinted">
       <div class="container">
-        <div class="section-header">
+        <div class="section-header" data-reveal style="--reveal-delay: 0ms;">
           <p class="eyebrow">Capabilities</p>
           <h2 class="section-title">Designed for daily-driver speed and clarity.</h2>
           <p class="section-lead">
@@ -122,7 +140,7 @@
         </div>
 
         <div class="capabilities-grid">
-          <article class="capability-card">
+          <article class="capability-card" data-reveal style="--reveal-delay: 0ms;">
             <span class="capability-index">01</span>
             <h3>Immediate-Mode CUI Shell</h3>
             <p>
@@ -130,7 +148,7 @@
             </p>
           </article>
 
-          <article class="capability-card">
+          <article class="capability-card" data-reveal style="--reveal-delay: 90ms;">
             <span class="capability-index">02</span>
             <h3>Complete ServiceLib Backend</h3>
             <p>
@@ -138,7 +156,7 @@
             </p>
           </article>
 
-          <article class="capability-card">
+          <article class="capability-card" data-reveal style="--reveal-delay: 180ms;">
             <span class="capability-index">03</span>
             <h3>Routing Studio &amp; Live Telemetry</h3>
             <p>
@@ -146,7 +164,7 @@
             </p>
           </article>
 
-          <article class="capability-card">
+          <article class="capability-card" data-reveal style="--reveal-delay: 270ms;">
             <span class="capability-index">04</span>
             <h3>OKLab Themes &amp; Verified Updates</h3>
             <p>
@@ -159,7 +177,7 @@
 
     <section id="download" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="section-header" data-reveal style="--reveal-delay: 0ms;">
           <p class="eyebrow">Downloads</p>
           <h2 class="section-title">Packages for every desktop platform.</h2>
           <p class="section-lead">
@@ -167,7 +185,7 @@
           </p>
         </div>
 
-        <div class="download-panel">
+        <div class="download-panel" data-reveal style="--reveal-delay: 100ms;">
           <div class="download-controls">
             <div class="segmented" role="tablist" aria-label="Target operating system">
               <button id="os-tab-windows" type="button" class="seg-btn" role="tab" data-os="windows" aria-selected="false">Windows</button>
@@ -197,7 +215,7 @@
 
     <section id="architecture" class="section section-tinted">
       <div class="container">
-        <div class="section-header">
+        <div class="section-header" data-reveal style="--reveal-delay: 0ms;">
           <p class="eyebrow">Architecture &amp; Credits</p>
           <h2 class="section-title">Standing on focused open-source foundations.</h2>
           <p class="section-lead">
@@ -206,7 +224,7 @@
         </div>
 
         <div class="credits-grid">
-          <article class="credit-card">
+          <article class="credit-card" data-reveal style="--reveal-delay: 0ms;">
             <div class="credit-top">
               <h3>CUI</h3>
               <span class="badge">MIT License</span>
@@ -217,7 +235,7 @@
             <a id="credit-cui-link" href="https://github.com/yappologistic/CUI" target="_blank" rel="noopener noreferrer" class="text-link">github.com/yappologistic/CUI</a>
           </article>
 
-          <article class="credit-card">
+          <article class="credit-card" data-reveal style="--reveal-delay: 100ms;">
             <div class="credit-top">
               <h3>CuiSharp</h3>
               <span class="badge">MIT License</span>
@@ -228,7 +246,7 @@
             <a id="credit-cuisharp-link" href="https://github.com/slaveOftime/CuiSharp" target="_blank" rel="noopener noreferrer" class="text-link">github.com/slaveOftime/CuiSharp</a>
           </article>
 
-          <article class="credit-card">
+          <article class="credit-card" data-reveal style="--reveal-delay: 200ms;">
             <div class="credit-top">
               <h3>v2rayN ServiceLib</h3>
               <span class="badge">GPL-3.0</span>
@@ -240,7 +258,7 @@
           </article>
         </div>
 
-        <div class="build-box">
+        <div class="build-box" data-reveal style="--reveal-delay: 120ms;">
           <div class="build-box-header">
             <div>
               <h3>Build from Source</h3>

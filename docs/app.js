@@ -154,9 +154,59 @@
   var themeToggle = document.getElementById("theme-toggle");
   var copyBuildBtn = document.getElementById("copy-build-cmd");
   var buildCmdBlock = document.getElementById("build-cmd-block");
+  var bgVideoLight = document.getElementById("bg-video-light");
+  var bgVideoDark = document.getElementById("bg-video-dark");
+  var reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+
+  function getActiveTheme() {
+    return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  }
+
+  function safePlay(video) {
+    if (!video || typeof video.play !== "function") return;
+    try {
+      var p = video.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(function () {
+          // Ignore strict browser autoplay rejections
+        });
+      }
+    } catch (e) {
+      // Ignore playback errors
+    }
+  }
+
+  function safePause(video) {
+    if (!video || typeof video.pause !== "function") return;
+    try {
+      if (!video.paused) {
+        video.pause();
+      }
+    } catch (e) {
+      // Ignore pause errors
+    }
+  }
+
+  function syncAmbientVideos(theme) {
+    var reduce = reducedMotionQuery && reducedMotionQuery.matches;
+    if (reduce || document.hidden) {
+      safePause(bgVideoLight);
+      safePause(bgVideoDark);
+      return;
+    }
+
+    var activeTheme = theme || getActiveTheme();
+    if (activeTheme === "dark") {
+      safePause(bgVideoLight);
+      safePlay(bgVideoDark);
+    } else {
+      safePause(bgVideoDark);
+      safePlay(bgVideoLight);
+    }
+  }
 
   function updateThemeToggleUi() {
-    var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    var isDark = getActiveTheme() === "dark";
     if (themeToggle) {
       themeToggle.setAttribute("aria-pressed", isDark ? "true" : "false");
     }
@@ -165,7 +215,7 @@
   if (themeToggle) {
     updateThemeToggleUi();
     themeToggle.addEventListener("click", function () {
-      var current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      var current = getActiveTheme();
       var next = current === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", next);
       try {
@@ -174,8 +224,93 @@
         // Ignore storage errors
       }
       updateThemeToggleUi();
+      syncAmbientVideos(next);
     });
   }
+
+  document.addEventListener("visibilitychange", function () {
+    syncAmbientVideos(getActiveTheme());
+  });
+
+  if (reducedMotionQuery && typeof reducedMotionQuery.addEventListener === "function") {
+    reducedMotionQuery.addEventListener("change", function () {
+      syncAmbientVideos(getActiveTheme());
+    });
+  }
+
+  syncAmbientVideos(getActiveTheme());
+
+  function initGlassReveals() {
+    var nodes = Array.prototype.slice.call(document.querySelectorAll("[data-reveal]"));
+    if (!nodes.length) return;
+
+    var reduce = reducedMotionQuery && reducedMotionQuery.matches;
+    if (reduce || !document.documentElement.classList.contains("has-reveal")) {
+      nodes.forEach(function (el) {
+        el.classList.add("is-revealed");
+      });
+      return;
+    }
+
+    function revealElement(el) {
+      if (!el.classList.contains("is-revealed")) {
+        el.classList.add("is-revealed");
+      }
+    }
+
+    function revealVisibleInViewport() {
+      var vh = window.innerHeight || document.documentElement.clientHeight || 900;
+      nodes.forEach(function (el) {
+        if (el.classList.contains("is-revealed")) return;
+        var rect = el.getBoundingClientRect();
+        if (rect.top <= vh + 24) {
+          revealElement(el);
+        }
+      });
+    }
+
+    var heroSection = document.getElementById("hero");
+    var heroNodes = heroSection ? Array.prototype.slice.call(heroSection.querySelectorAll("[data-reveal]")) : [];
+
+    // Trigger above-the-fold staggered hero reveal on double rAF
+    window.requestAnimationFrame(function () {
+      window.requestAnimationFrame(function () {
+        heroNodes.forEach(revealElement);
+        revealVisibleInViewport();
+      });
+    });
+
+    if (typeof window.IntersectionObserver === "function") {
+      var observer = new window.IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting || entry.boundingClientRect.top <= (window.innerHeight || 900)) {
+              revealElement(entry.target);
+              observer.unobserve(entry.target);
+            }
+          });
+        },
+        {
+          threshold: 0.08,
+          rootMargin: "0px 0px -36px 0px"
+        }
+      );
+
+      nodes.forEach(function (el) {
+        if (heroNodes.indexOf(el) === -1) {
+          observer.observe(el);
+        }
+      });
+    } else {
+      nodes.forEach(revealElement);
+    }
+
+    // Fallback check for fast jumps or deep-link hash scrolls
+    window.addEventListener("scroll", revealVisibleInViewport, { passive: true });
+    window.setTimeout(revealVisibleInViewport, 2200);
+  }
+
+  initGlassReveals();
 
   if (heroDownloadBtn) {
     var labelSpan = heroDownloadBtn.querySelector("span");
@@ -223,7 +358,7 @@
 
     downloadGrid.innerHTML = "";
 
-    entries.forEach(function (entry) {
+    entries.forEach(function (entry, idx) {
       var fileName = entry.pattern(state.version, state.variant);
       var apiAsset = state.assetsByName[fileName];
       var href = apiAsset ? apiAsset.browser_download_url : (state.liveLoaded ? baseReleaseUrl : baseDownloadUrl + fileName);
@@ -231,6 +366,7 @@
 
       var card = document.createElement("div");
       card.className = "asset-card";
+      card.style.setProperty("--card-delay", (idx * 45) + "ms");
 
       var info = document.createElement("div");
       info.className = "asset-info";
