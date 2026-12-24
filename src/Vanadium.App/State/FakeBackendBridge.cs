@@ -113,6 +113,7 @@ public sealed class FakeBackendBridge : IBackendBridge
     public event Action<string, string>? ShareQrRequested;
     public event Action<SubItem>? EditSubscriptionRequested;
     public event Action<RoutingItem, RulesItem?>? EditRoutingRuleRequested;
+    public event Action<RoutingItem, bool>? EditRoutingProfileRequested;
     public event Action? OpenUpdateSheetRequested;
 
     public IReadOnlyList<LogEntrySnapshot> DrainPendingLogs()
@@ -146,6 +147,7 @@ public sealed class FakeBackendBridge : IBackendBridge
     public void RequestShareQr(string remarks, string uri) => ShareQrRequested?.Invoke(remarks, uri);
     public void RequestEditSub(SubItem item) => EditSubscriptionRequested?.Invoke(item);
     public void RequestEditRoutingRule(RoutingItem routing, RulesItem? rule) => EditRoutingRuleRequested?.Invoke(routing, rule);
+    public void RequestEditRoutingProfile(RoutingItem routing, bool isNew) => EditRoutingProfileRequested?.Invoke(routing, isNew);
     public void RequestOpenUpdateSheet() => OpenUpdateSheetRequested?.Invoke();
 
     public Task InitializeAsync()
@@ -235,7 +237,13 @@ public sealed class FakeBackendBridge : IBackendBridge
 
     public Task DeleteServersAsync(IReadOnlyList<string> ids)
     {
+        var deletedActive = ids.Contains(_activeServerId);
         _profiles.RemoveAll(p => ids.Contains(p.IndexId));
+        if (deletedActive)
+        {
+            _activeServerId = _profiles.FirstOrDefault()?.IndexId ?? string.Empty;
+        }
+
         RebuildSnapshots();
         return Task.CompletedTask;
     }
@@ -390,6 +398,8 @@ public sealed class FakeBackendBridge : IBackendBridge
         return Task.CompletedTask;
     }
 
+    public int ReloadCount { get; private set; }
+
     public Task SaveRoutingAsync(RoutingItem item)
     {
         if (string.IsNullOrEmpty(item.Id))
@@ -410,13 +420,24 @@ public sealed class FakeBackendBridge : IBackendBridge
             }
         }
 
+        if (item.IsActive || string.Equals(item.Id, _activeRoutingId, StringComparison.Ordinal))
+        {
+            ReloadCount++;
+        }
+
         RebuildSnapshots();
         return Task.CompletedTask;
     }
 
     public Task DeleteRoutingAsync(string id)
     {
+        var wasActive = string.Equals(id, _activeRoutingId, StringComparison.Ordinal);
         _routings.RemoveAll(r => r.Id == id);
+        if (wasActive)
+        {
+            _activeRoutingId = _routings.FirstOrDefault()?.Id ?? string.Empty;
+        }
+
         RebuildSnapshots();
         return Task.CompletedTask;
     }
@@ -477,7 +498,15 @@ public sealed class FakeBackendBridge : IBackendBridge
             r.Id == _activeRoutingId,
             r.RuleNum,
             r.DomainStrategy ?? "IPIfNonMatch",
-            [])).ToList();
+            ServiceLib.Common.JsonUtils.Deserialize<List<RulesItem>>(r.RuleSet) ?? [],
+            DomainStrategy4Singbox: r.DomainStrategy4Singbox ?? string.Empty,
+            FinalOutboundTag: r.FinalOutboundTag ?? string.Empty,
+            CustomRulesetPath4Singbox: r.CustomRulesetPath4Singbox ?? string.Empty,
+            Url: r.Url ?? string.Empty,
+            Sort: r.Sort,
+            Locked: r.Locked,
+            Enabled: r.Enabled,
+            CustomIcon: r.CustomIcon ?? string.Empty)).ToList();
 
         var active = Servers.FirstOrDefault(s => s.IsActive);
         Speed = new LiveSpeedSnapshot(

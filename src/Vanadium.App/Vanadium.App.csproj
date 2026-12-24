@@ -27,8 +27,13 @@
 
   <ItemGroup>
     <PackageReference Include="CuiSharp" />
+    <PackageReference Include="EmojiText.Net" Aliases="EmojiTextLib" />
     <PackageReference Include="MinVer" PrivateAssets="all" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\Twemoji.Mozilla.ttf" LogicalName="Vanadium.App.Assets.Twemoji.Mozilla.ttf" />
   </ItemGroup>
 
   <ItemGroup>

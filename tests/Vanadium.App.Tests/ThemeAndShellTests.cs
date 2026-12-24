@@ -165,15 +165,15 @@ public sealed class ThemeAndShellTests
     [Fact]
     public void EmojiText_ParsesFlagsAndEmojisAndRendersCleanly()
     {
-        Assert.False(EmojiText.ContainsEmoji("Europe West-01"));
-        Assert.True(EmojiText.ContainsEmoji("🇮🇹 Europe West 🚀-01"));
+        Assert.False(Vanadium.App.Components.EmojiText.ContainsEmoji("Europe West-01"));
+        Assert.True(Vanadium.App.Components.EmojiText.ContainsEmoji("🇮🇹 Europe West 🚀-01"));
 
-        var segments = EmojiText.Parse("🇮🇹 Europe West 🚀-01");
+        var segments = Vanadium.App.Components.EmojiText.Parse("🇮🇹 Europe West 🚀-01");
         Assert.Equal(4, segments.Count);
-        Assert.Equal(new EmojiText.TextSegment(EmojiText.SegmentKind.Flag, "🇮🇹", "IT"), segments[0]);
-        Assert.Equal(new EmojiText.TextSegment(EmojiText.SegmentKind.Text, " Europe West "), segments[1]);
-        Assert.Equal(new EmojiText.TextSegment(EmojiText.SegmentKind.Emoji, "🚀"), segments[2]);
-        Assert.Equal(new EmojiText.TextSegment(EmojiText.SegmentKind.Text, "-01"), segments[3]);
+        Assert.Equal(new Vanadium.App.Components.EmojiText.TextSegment(Vanadium.App.Components.EmojiText.SegmentKind.Flag, "🇮🇹", "IT"), segments[0]);
+        Assert.Equal(new Vanadium.App.Components.EmojiText.TextSegment(Vanadium.App.Components.EmojiText.SegmentKind.Text, " Europe West "), segments[1]);
+        Assert.Equal(new Vanadium.App.Components.EmojiText.TextSegment(Vanadium.App.Components.EmojiText.SegmentKind.Emoji, "🚀"), segments[2]);
+        Assert.Equal(new Vanadium.App.Components.EmojiText.TextSegment(Vanadium.App.Components.EmojiText.SegmentKind.Text, "-01"), segments[3]);
 
         var tempDir = Directory.CreateTempSubdirectory("vanadium_emoji_test_");
         try

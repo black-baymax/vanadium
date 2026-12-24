@@ -29,6 +29,12 @@ public sealed class RoutingWorkspace
     private string _tplJson = "{\n  \"remarks\": \"Custom template\"\n}";
     private string? _tplValidationMsg;
 
+    private bool _confirmDeleteProfileOpen;
+    private string? _pendingDeleteProfileId;
+    private string _pendingDeleteProfileName = string.Empty;
+
+    public bool IsConfirmDialogOpen => _confirmDeleteProfileOpen;
+
     public void Draw(Ui ui, AppShell shell, IBackendBridge bridge)
     {
         using (ui.Column(new Box { Width = Size.Fill, Height = Size.Fill, Pad = 16, Gap = 12 }))
@@ -56,6 +62,8 @@ public sealed class RoutingWorkspace
                     break;
             }
         }
+
+        DrawDeleteProfileConfirmDialog(ui, bridge);
     }
 
     private void DrawRoutingRulesTab(Ui ui, AppShell shell, IBackendBridge bridge)
@@ -63,7 +71,16 @@ public sealed class RoutingWorkspace
         var routings = bridge.Routings;
         if (routings.Count == 0)
         {
-            ui.Text("No routing profiles found.", new TextOpts { Color = Color.TextSecondary });
+            using (ui.Column(new Box { Width = Size.Fill, Height = Size.Fill, Align = Align.Center, Justify = Justify.Center, Gap = 10 }))
+            {
+                ui.Icon(Icons.GitBranch, 28f, Color.TextMuted);
+                ui.Text("No routing rulesets found.", new TextOpts { Font = Font.Medium });
+                if (ui.Button("New Ruleset", new ButtonOpts { Icon = Icons.Plus, Size = ControlSize.Sm, Variant = ButtonVariant.Primary }))
+                {
+                    RequestEditProfile(bridge, new RoutingItem { DomainStrategy = "IPIfNonMatch", RuleSet = "[]", Enabled = true }, isNew: true);
+                }
+            }
+
             return;
         }
 
@@ -71,13 +88,54 @@ public sealed class RoutingWorkspace
         var profileNames = routings.Select(r => r.IsActive ? $"{r.Remarks} (Active)" : r.Remarks).ToArray();
         var current = routings[_selectedProfileIdx];
 
-        using (ui.Row(new Box { Width = Size.Fill, Align = Align.Center, Gap = 8, Wrap = true }))
+        using (ui.Row(new Box { Width = Size.Fill, Align = Align.Center, Gap = 6, Wrap = true }))
         {
             ui.Select("routing-profile-sel", profileNames, ref _selectedProfileIdx, new SelectOpts { Width = Size.Px(220) });
 
-            if (!current.IsActive && ui.Button("Activate Profile", new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Primary }))
+            if (!current.IsActive && ui.Button("Activate", new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Primary, Tooltip = "Set this ruleset active and reload core" }))
             {
                 _ = bridge.SelectRoutingAsync(current.Id);
+            }
+
+            if (ui.IconButton(Icons.Plus, new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Outline, Tooltip = "New Ruleset" }))
+            {
+                var created = new RoutingItem
+                {
+                    DomainStrategy = "IPIfNonMatch",
+                    RuleSet = "[]",
+                    Enabled = true,
+                    Sort = routings.Count + 1,
+                };
+                RequestEditProfile(bridge, created, isNew: true);
+            }
+
+            if (ui.IconButton(Icons.Pencil, new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Outline, Tooltip = "Edit Ruleset" }))
+            {
+                RequestEditProfile(bridge, BuildRoutingEntity(current), isNew: false);
+            }
+
+            if (ui.IconButton(Icons.Copy, new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Outline, Tooltip = "Duplicate Ruleset" }))
+            {
+                var copy = BuildRoutingEntity(current);
+                copy.Id = Utils.GetGuid(false);
+                copy.Remarks = $"{current.Remarks} (Copy)";
+                copy.IsActive = false;
+                copy.Locked = false;
+                copy.Sort = routings.Count + 1;
+                _ = bridge.SaveRoutingAsync(copy);
+            }
+
+            if (ui.IconButton(Icons.Trash2, new ButtonOpts
+            {
+                Size = ControlSize.Sm,
+                Variant = ButtonVariant.Outline,
+                Disabled = routings.Count <= 1 || current.Locked,
+                Tooltip = current.Locked ? "Locked ruleset cannot be deleted" : routings.Count <= 1 ? "At least one ruleset is required" : "Delete Ruleset",
+            }))
+            {
+                _pendingDeleteProfileId = current.Id;
+                _pendingDeleteProfileName = current.Remarks;
+                _confirmDeleteProfileOpen = true;
             }
 
             ui.Spacer();
@@ -212,8 +270,8 @@ public sealed class RoutingWorkspace
                 }
                 else
                 {
-                    _dnsValidationMsg = "DNS configuration saved.";
-                    _ = SaveDnsAsync(shell);
+                    _dnsValidationMsg = "DNS configuration saved and applying...";
+                    _ = SaveDnsAsync(shell, bridge);
                 }
             }
         }
@@ -256,8 +314,8 @@ public sealed class RoutingWorkspace
                 }
                 else
                 {
-                    _tplValidationMsg = "Full config template saved.";
-                    _ = SaveTemplateAsync(shell);
+                    _tplValidationMsg = "Full config template saved and applying...";
+                    _ = SaveTemplateAsync(shell, bridge);
                 }
             }
         }
@@ -298,7 +356,7 @@ public sealed class RoutingWorkspace
         }
     }
 
-    private async Task SaveDnsAsync(AppShell shell)
+    private async Task SaveDnsAsync(AppShell shell, IBackendBridge bridge)
     {
         try
         {
@@ -309,7 +367,8 @@ public sealed class RoutingWorkspace
             item.NormalDNS = _dnsNormalJson;
             item.TunDNS = _dnsTunJson;
             await ConfigDbHandler.SaveDNSItems(item);
-            shell.Toasts.Enqueue("DNS configuration saved", Tone.Success);
+            await bridge.ReloadCoreAsync();
+            shell.Toasts.Enqueue("DNS configuration saved & applied", Tone.Success);
         }
         catch (Exception ex)
         {
@@ -338,7 +397,7 @@ public sealed class RoutingWorkspace
         }
     }
 
-    private async Task SaveTemplateAsync(AppShell shell)
+    private async Task SaveTemplateAsync(AppShell shell, IBackendBridge bridge)
     {
         try
         {
@@ -347,11 +406,47 @@ public sealed class RoutingWorkspace
             item.Enabled = _tplEnabled;
             item.Config = _tplJson;
             await ConfigDbHandler.SaveFullConfigTemplate(item);
-            shell.Toasts.Enqueue("Full config template saved", Tone.Success);
+            await bridge.ReloadCoreAsync();
+            shell.Toasts.Enqueue("Full config template saved & applied", Tone.Success);
         }
         catch (Exception ex)
         {
             _tplValidationMsg = ex.Message;
+        }
+    }
+
+    private void DrawDeleteProfileConfirmDialog(Ui ui, IBackendBridge bridge)
+    {
+        if (!_confirmDeleteProfileOpen || string.IsNullOrEmpty(_pendingDeleteProfileId))
+        {
+            return;
+        }
+
+        using var dlg = ui.Dialog("Delete Ruleset?", ref _confirmDeleteProfileOpen, new DialogOpts { Width = 400f });
+        if (!dlg.Open)
+        {
+            return;
+        }
+
+        ui.Text($"Delete routing ruleset \"{_pendingDeleteProfileName}\" and all its rules? This cannot be undone.",
+            new TextOpts { Size = 13f, Color = Color.TextSecondary });
+
+        using (ui.DialogFooter())
+        {
+            if (ui.Button("Cancel", new ButtonOpts { Variant = ButtonVariant.Outline }))
+            {
+                _confirmDeleteProfileOpen = false;
+                _pendingDeleteProfileId = null;
+            }
+
+            if (ui.Button("Delete", new ButtonOpts { Variant = ButtonVariant.Danger, Icon = Icons.Trash2 }))
+            {
+                var id = _pendingDeleteProfileId!;
+                _pendingDeleteProfileId = null;
+                _confirmDeleteProfileOpen = false;
+                _selectedProfileIdx = Math.Max(0, _selectedProfileIdx - 1);
+                _ = bridge.DeleteRoutingAsync(id);
+            }
         }
     }
 
@@ -370,13 +465,21 @@ public sealed class RoutingWorkspace
         }
     }
 
-    private static RoutingItem BuildRoutingEntity(RoutingProfileSnapshot profile)
+    public static RoutingItem BuildRoutingEntity(RoutingProfileSnapshot profile)
         => new()
         {
             Id = profile.Id,
             Remarks = profile.Remarks,
             IsActive = profile.IsActive,
             DomainStrategy = profile.DomainStrategy,
+            DomainStrategy4Singbox = profile.DomainStrategy4Singbox,
+            FinalOutboundTag = profile.FinalOutboundTag,
+            CustomRulesetPath4Singbox = profile.CustomRulesetPath4Singbox,
+            Url = profile.Url,
+            Sort = profile.Sort,
+            Locked = profile.Locked,
+            Enabled = profile.Enabled,
+            CustomIcon = profile.CustomIcon,
             RuleNum = profile.Rules.Count,
             RuleSet = JsonUtils.Serialize(profile.Rules.ToList(), false),
         };
@@ -398,6 +501,18 @@ public sealed class RoutingWorkspace
         else if (bridge is ServiceLibBackendBridge real)
         {
             real.RequestEditRoutingRule(routing, rule);
+        }
+    }
+
+    private static void RequestEditProfile(IBackendBridge bridge, RoutingItem routing, bool isNew)
+    {
+        if (bridge is FakeBackendBridge fake)
+        {
+            fake.RequestEditRoutingProfile(routing, isNew);
+        }
+        else if (bridge is ServiceLibBackendBridge real)
+        {
+            real.RequestEditRoutingProfile(routing, isNew);
         }
     }
 }

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.WebSockets;
 using System.Text;
 using CuiSharp;
 using ReactiveUI.Primitives.Extensions;
@@ -13,6 +14,7 @@ using ServiceLib.Handler.Fmt;
 using ServiceLib.Handler.SysProxy;
 using ServiceLib.Helper;
 using ServiceLib.Manager;
+using System.Text.Json;
 using ServiceLib.Models.Configs;
 using ServiceLib.Models.Dto;
 using ServiceLib.Models.Entities;
@@ -24,19 +26,43 @@ namespace Vanadium.App.State;
 
 public sealed class ServiceLibBackendBridge : IBackendBridge
 {
+    private const int SparkCapacity = 24;
+    private const int HistoryCapacity = 60;
+
     private readonly Config _config;
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
+    private readonly SemaphoreSlim _clashGate = new(1, 1);
     private readonly SemaphoreSlim _uiSignal = new(0, 1);
+    private readonly object _telemetryLock = new();
     private readonly ConcurrentQueue<LogEntrySnapshot> _pendingLogs = new();
     private readonly ConcurrentQueue<PendingToast> _pendingToasts = new();
     private readonly List<IDisposable> _subscriptions = [];
-    private readonly float[] _sparkRing = new float[24];
+    private readonly float[] _sparkRing = new float[SparkCapacity];
+    private readonly float[] _downHistoryRing = new float[HistoryCapacity];
+    private readonly float[] _upHistoryRing = new float[HistoryCapacity];
     private int _sparkCount;
+    private int _historyCount;
     private SpeedtestService? _speedtest;
     private ClashItem? _lastClashItem;
-    private ServerSpeedItem? _lastSpeedStats;
+    private long _lastProxyDownBps;
+    private long _lastProxyUpBps;
+    private long _lastDirectDownBps;
+    private long _lastDirectUpBps;
     private long _speedSampleSeq;
+    private long _prevXrayProxyUpBytes;
+    private long _prevXrayProxyDownBytes;
+    private long _prevXrayDirectUpBytes;
+    private long _prevXrayDirectDownBytes;
+    private bool _hasXrayBaseline;
+    private ECoreType _mainCoreType = ECoreType.Xray;
+    private bool _hasTunPreService;
+    private int _clashConsecutiveFailures;
+    private volatile bool _reloadPending;
+    private CancellationTokenSource? _debouncedReloadCts;
+    private CancellationTokenSource? _telemetryCts;
     private CancellationTokenSource? _autoPingCts;
+    private string? _lastSnackMsg;
+    private DateTimeOffset _lastSnackUtc = DateTimeOffset.MinValue;
     private volatile bool _hasPendingUiWork;
     private volatile bool _disposed;
 
@@ -59,6 +85,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
     public event Action<string, string>? ShareQrRequested;
     public event Action<SubItem>? EditSubscriptionRequested;
     public event Action<RoutingItem, RulesItem?>? EditRoutingRuleRequested;
+    public event Action<RoutingItem, bool>? EditRoutingProfileRequested;
     public event Action? OpenUpdateSheetRequested;
 
     public IReadOnlyList<LogEntrySnapshot> DrainPendingLogs()
@@ -89,6 +116,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
     public void RequestShareQr(string remarks, string uri) => ShareQrRequested?.Invoke(remarks, uri);
     public void RequestEditSub(SubItem item) => EditSubscriptionRequested?.Invoke(item);
     public void RequestEditRoutingRule(RoutingItem routing, RulesItem? rule) => EditRoutingRuleRequested?.Invoke(routing, rule);
+    public void RequestEditRoutingProfile(RoutingItem routing, bool isNew) => EditRoutingProfileRequested?.Invoke(routing, isNew);
     public void RequestOpenUpdateSheet() => OpenUpdateSheetRequested?.Invoke();
 
     public async Task InitializeAsync()
@@ -112,7 +140,10 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             await ConfigTextHandler.SaveConfig();
         }
 
-        await StatisticsManager.Instance.Init(_config, OnStatisticsUpdatedAsync);
+        // Keep StatisticsManager initialized for SQLite ServerStatItem persistence;
+        // live UI telemetry is driven by our byte-accurate 1Hz loop below.
+        await StatisticsManager.Instance.Init(_config, static _ => Task.CompletedTask);
+        StartLiveTelemetryLoop();
 
         await RefreshServersAsync();
         await SysProxyHandler.UpdateSysProxy(_config, false);
@@ -179,7 +210,15 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             r.IsActive,
             r.RuleNum,
             r.DomainStrategy ?? "IPIfNonMatch",
-            JsonUtils.Deserialize<List<RulesItem>>(r.RuleSet) ?? [])).ToList();
+            JsonUtils.Deserialize<List<RulesItem>>(r.RuleSet) ?? [],
+            DomainStrategy4Singbox: r.DomainStrategy4Singbox ?? string.Empty,
+            FinalOutboundTag: r.FinalOutboundTag ?? string.Empty,
+            CustomRulesetPath4Singbox: r.CustomRulesetPath4Singbox ?? string.Empty,
+            Url: r.Url ?? string.Empty,
+            Sort: r.Sort,
+            Locked: r.Locked,
+            Enabled: r.Enabled,
+            CustomIcon: r.CustomIcon ?? string.Empty)).ToList();
 
         UpdateSpeedHeaderSnapshot();
         EnsureFallbackProxyGroups();
@@ -211,35 +250,48 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
     {
         if (!await _reloadGate.WaitAsync(0))
         {
+            _reloadPending = true;
             return;
         }
 
         try
         {
-            IsReloading = true;
-            SignalUiUpdate();
-            var profileItem = await ConfigTextHandler.GetDefaultServer();
-            if (profileItem is null)
+            do
             {
-                EnqueueToast(ResUI.CheckServerSettings, Tone.Warning);
-                return;
-            }
+                _reloadPending = false;
+                IsReloading = true;
+                ResetTelemetryBaseline();
+                SignalUiUpdate();
 
-            var buildResult = await CoreConfigContextBuilder.BuildAll(_config, profileItem);
-            if (!buildResult.Success)
-            {
-                var err = buildResult.CombinedValidatorResult?.Errors.FirstOrDefault() ?? "Failed to build core config.";
-                EnqueueLog(err, LogLevel.Error);
-                EnqueueToast(err, Tone.Danger);
-                return;
-            }
+                var profileItem = await ConfigTextHandler.GetDefaultServer();
+                if (profileItem is null)
+                {
+                    EnqueueToast(ResUI.CheckServerSettings, Tone.Warning);
+                    return;
+                }
 
-            await CoreManager.Instance.LoadCore(buildResult.MainResult.Context, buildResult.PreSocksResult?.Context);
-            await SysProxyHandler.UpdateSysProxy(_config, false);
-            await RefreshServersAsync();
-            TriggerAutoPingActiveServer(profileItem.IndexId);
-            _ = RefreshClashAsync();
-            EnqueueToast($"Core active: {profileItem.Remarks}", Tone.Success);
+                var buildResult = await CoreConfigContextBuilder.BuildAll(_config, profileItem);
+                if (!buildResult.Success)
+                {
+                    var err = buildResult.CombinedValidatorResult?.Errors.FirstOrDefault() ?? "Failed to build core config.";
+                    EnqueueLog(err, LogLevel.Error);
+                    EnqueueToast(err, Tone.Danger);
+                    return;
+                }
+
+                _mainCoreType = buildResult.MainResult.Context.RunCoreType;
+                _hasTunPreService = buildResult.PreSocksResult is not null;
+                _clashConsecutiveFailures = 0;
+
+                await CoreManager.Instance.LoadCore(buildResult.MainResult.Context, buildResult.PreSocksResult?.Context);
+                await SysProxyHandler.UpdateSysProxy(_config, false);
+                ResetTelemetryBaseline();
+                await RefreshServersAsync();
+                TriggerAutoPingActiveServer(profileItem.IndexId);
+                _ = RefreshClashAsync();
+                EnqueueToast($"Core active: {profileItem.Remarks}", Tone.Success);
+            }
+            while (_reloadPending && !_disposed);
         }
         catch (Exception ex)
         {
@@ -252,6 +304,35 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             _reloadGate.Release();
             SignalUiUpdate();
         }
+    }
+
+    private void ScheduleDebouncedReload(int delayMs = 300)
+    {
+        var nextCts = new CancellationTokenSource();
+        var prevCts = Interlocked.Exchange(ref _debouncedReloadCts, nextCts);
+        try
+        {
+            prevCts?.Cancel();
+            prevCts?.Dispose();
+        }
+        catch
+        {
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, nextCts.Token).ConfigureAwait(false);
+                if (!nextCts.Token.IsCancellationRequested && !_disposed)
+                {
+                    await ReloadCoreAsync().ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
     }
 
     public async Task<int> ImportFromTextAsync(string text, string? subId = null)
@@ -296,9 +377,22 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             return;
         }
 
+        var deletedActive = items.Any(i => string.Equals(i.IndexId, _config.IndexId, StringComparison.Ordinal));
         await ConfigDbHandler.RemoveServers(items);
         await RefreshServersAsync();
         EnqueueToast($"Removed {items.Count} server(s)", Tone.Info);
+
+        if (deletedActive)
+        {
+            if (Servers.Count > 0)
+            {
+                await ReloadCoreAsync();
+            }
+            else
+            {
+                await CoreManager.Instance.CoreStop();
+            }
+        }
     }
 
     public async Task RunPingAsync(IReadOnlyList<string> ids, bool realDelay)
@@ -403,12 +497,18 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
     public async Task RefreshClashAsync()
     {
-        if (!AppManager.Instance.IsRunningCore(ECoreType.sing_box))
+        if (!AppManager.Instance.IsRunningCore(ECoreType.sing_box) && !_hasTunPreService)
         {
             Connections = [];
             _lastClashItem = null;
+            _clashConsecutiveFailures = 0;
             BuildFallbackProxyGroups();
             SignalUiUpdate();
+            return;
+        }
+
+        if (!await _clashGate.WaitAsync(0))
+        {
             return;
         }
 
@@ -418,10 +518,12 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             using var httpClient = HttpClientHelper.Instance.GetHttpClient(false);
             httpClient.Timeout = TimeSpan.FromSeconds(2);
 
+            var anySuccess = false;
             try
             {
                 var connsJson = await httpClient.GetStringAsync($"{baseUrl}/connections");
                 var conns = JsonUtils.Deserialize<ClashConnections>(connsJson);
+                anySuccess = true;
                 if (conns?.connections is { } rawConns)
                 {
                     var dtNow = DateTime.Now;
@@ -451,7 +553,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             }
             catch
             {
-                Connections = [];
+                // Preserve last-known Connections across transient poll hiccups.
             }
 
             ClashProxies? clashProxies = null;
@@ -459,6 +561,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             {
                 var proxiesJson = await httpClient.GetStringAsync($"{baseUrl}/proxies");
                 clashProxies = JsonUtils.Deserialize<ClashProxies>(proxiesJson);
+                anySuccess = true;
             }
             catch
             {
@@ -469,10 +572,26 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
             {
                 var providersJson = await httpClient.GetStringAsync($"{baseUrl}/providers/proxies");
                 clashProviders = JsonUtils.Deserialize<ClashProviders>(providersJson);
+                anySuccess = true;
             }
             catch
             {
             }
+
+            if (!anySuccess)
+            {
+                _clashConsecutiveFailures++;
+                if (_clashConsecutiveFailures >= 3)
+                {
+                    Connections = [];
+                    _lastClashItem = null;
+                    BuildFallbackProxyGroups();
+                }
+
+                return;
+            }
+
+            _clashConsecutiveFailures = 0;
 
             var clashItem = new ClashItem();
             if (clashProxies?.proxies is { Count: > 0 } rawProxies)
@@ -512,19 +631,19 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
                     {
                         proxies.TryGetValue(n, out var detail);
                         var delay = detail?.history?.LastOrDefault()?.delay ?? 0;
-                        return new ProxyNodeSnapshot(n, detail?.type ?? string.Empty, delay, string.Equals(kv.Value.now, n, StringComparison.Ordinal));
+                        return new ProxyNodeSnapshot(string.IsNullOrWhiteSpace(n) ? detail?.type ?? "Outbound" : n, detail?.type ?? string.Empty, delay, string.Equals(kv.Value.now, n, StringComparison.Ordinal));
                     }).ToList();
 
                     groups.Add(new ProxyGroupSnapshot(kv.Key, kv.Value.type ?? "Selector", kv.Value.now, nodes, IsClashGroup: true));
                 }
 
-                if (groups.Count == 0)
+                if (groups.Count == 0 && !IsXrayMainCore(_mainCoreType))
                 {
                     var activeServer = Servers.FirstOrDefault(s => s.IsActive);
                     var leafNodes = proxies
                         .Where(kv => !string.Equals(kv.Key, "GLOBAL", StringComparison.OrdinalIgnoreCase))
                         .Select(kv => new ProxyNodeSnapshot(
-                            kv.Key,
+                            string.IsNullOrWhiteSpace(kv.Key) ? kv.Value.type ?? "Outbound" : kv.Key,
                             kv.Value.type ?? "Outbound",
                             kv.Value.history?.LastOrDefault()?.delay ?? kv.Value.delay,
                             string.Equals(kv.Key, Global.ProxyTag, StringComparison.OrdinalIgnoreCase)))
@@ -550,7 +669,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
                     BuildFallbackProxyGroups();
                 }
             }
-            else
+            else if (ProxyGroups.Count == 0)
             {
                 BuildFallbackProxyGroups();
             }
@@ -558,10 +677,16 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
         catch (Exception ex)
         {
             Logging.SaveLog("ServiceLibBackendBridge.RefreshClashAsync", ex);
-            BuildFallbackProxyGroups();
+            _clashConsecutiveFailures++;
+            if (_clashConsecutiveFailures >= 3)
+            {
+                Connections = [];
+                BuildFallbackProxyGroups();
+            }
         }
         finally
         {
+            _clashGate.Release();
             SignalUiUpdate();
         }
     }
@@ -596,12 +721,18 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
     public async Task UpdateSubscriptionsAsync(string? subId, bool viaProxy)
     {
+        string? lastMsg = null;
         var handler = new SubscriptionHandler(_config, viaProxy, async (blShowMsg, msg) =>
         {
-            EnqueueLog(msg, LogLevel.Info);
-            if (blShowMsg)
+            EnqueueLog(msg, InferLogLevel(msg));
+            if (blShowMsg && !string.IsNullOrWhiteSpace(msg))
             {
-                EnqueueToast(msg, Tone.Info);
+                lastMsg = msg;
+                var level = InferLogLevel(msg);
+                if (level is LogLevel.Error or LogLevel.Warn)
+                {
+                    EnqueueToast(msg, level == LogLevel.Error ? Tone.Danger : Tone.Warning);
+                }
             }
 
             await Task.CompletedTask;
@@ -609,6 +740,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
         await handler.UpdateProcess(subId ?? string.Empty);
         await RefreshServersAsync();
+        EnqueueToast(string.IsNullOrWhiteSpace(lastMsg) ? "Subscriptions updated" : lastMsg, Tone.Success);
     }
 
     public async Task SaveSubscriptionAsync(SubItem item)
@@ -628,10 +760,20 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
     public async Task SaveRoutingAsync(RoutingItem item)
     {
+        var activeId = Routings.FirstOrDefault(r => r.IsActive)?.Id;
+        var isActive = item.IsActive || (!string.IsNullOrEmpty(activeId) && string.Equals(item.Id, activeId, StringComparison.Ordinal));
         if (await ConfigDbHandler.SaveRoutingItem(item) == 0)
         {
             await RefreshServersAsync();
-            EnqueueToast($"Saved routing {item.Remarks}", Tone.Success);
+            if (isActive)
+            {
+                ScheduleDebouncedReload();
+                EnqueueToast($"Saved & applying routing: {item.Remarks}", Tone.Success);
+            }
+            else
+            {
+                EnqueueToast($"Saved routing: {item.Remarks}", Tone.Success);
+            }
         }
     }
 
@@ -640,8 +782,17 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
         var item = await ConfigDbQuery.GetRoutingItem(id);
         if (item is not null)
         {
+            var wasActive = item.IsActive;
             await ConfigDbHandler.RemoveRoutingItem(item);
             await RefreshServersAsync();
+            if (wasActive)
+            {
+                var fallback = Routings.FirstOrDefault();
+                if (fallback is not null)
+                {
+                    await SelectRoutingAsync(fallback.Id);
+                }
+            }
         }
     }
 
@@ -678,15 +829,9 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
     public void Dispose()
     {
         _disposed = true;
-        var cts = Interlocked.Exchange(ref _autoPingCts, null);
-        try
-        {
-            cts?.Cancel();
-            cts?.Dispose();
-        }
-        catch
-        {
-        }
+        CancelAndDispose(ref _autoPingCts);
+        CancelAndDispose(ref _telemetryCts);
+        CancelAndDispose(ref _debouncedReloadCts);
 
         foreach (var sub in _subscriptions)
         {
@@ -695,24 +840,56 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
         _subscriptions.Clear();
         _reloadGate.Dispose();
+        _clashGate.Dispose();
         _uiSignal.Dispose();
+    }
+
+    private static void CancelAndDispose(ref CancellationTokenSource? field)
+    {
+        var cts = Interlocked.Exchange(ref field, null);
+        try
+        {
+            cts?.Cancel();
+            cts?.Dispose();
+        }
+        catch
+        {
+        }
     }
 
     private void SubscribeAppEvents()
     {
         _subscriptions.Add(AppEvents.SendSnackMsgRequested.AsObservable().Subscribe(new ActionObserver<string>(msg =>
         {
-            EnqueueToast(msg, Tone.Info);
+            if (string.IsNullOrWhiteSpace(msg))
+            {
+                return;
+            }
+
+            var trimmed = msg.Trim();
+            var now = DateTimeOffset.UtcNow;
+            if (string.Equals(_lastSnackMsg, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                (now - _lastSnackUtc) < TimeSpan.FromSeconds(2))
+            {
+                return;
+            }
+
+            _lastSnackMsg = trimmed;
+            _lastSnackUtc = now;
+            var level = InferLogLevel(trimmed);
+            EnqueueLog(trimmed, level);
+            var tone = level switch
+            {
+                LogLevel.Error => Tone.Danger,
+                LogLevel.Warn => Tone.Warning,
+                _ => Tone.Info,
+            };
+            EnqueueToast(trimmed, tone);
         })));
 
         _subscriptions.Add(AppEvents.SendMsgViewRequested.AsObservable().Subscribe(new ActionObserver<string>(msg =>
         {
             EnqueueLog(msg, InferLogLevel(msg));
-        })));
-
-        _subscriptions.Add(AppEvents.DispatcherStatisticsRequested.AsObservable().Subscribe(new ActionObserver<ServerSpeedItem>(stat =>
-        {
-            _ = OnStatisticsUpdatedAsync(stat);
         })));
     }
 
@@ -725,10 +902,19 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
 
     private Task OnCoreMessageAsync(bool notify, string msg)
     {
-        EnqueueLog(msg, InferLogLevel(msg));
-        if (notify)
+        var level = InferLogLevel(msg);
+        EnqueueLog(msg, level);
+        // Suppress routine core-start summary toasts while ReloadCoreAsync is running
+        // (ReloadCoreAsync emits a single "Core active: ..." toast on completion).
+        if (notify && (!IsReloading || level is LogLevel.Error or LogLevel.Warn))
         {
-            EnqueueToast(msg, Tone.Info);
+            var tone = level switch
+            {
+                LogLevel.Error => Tone.Danger,
+                LogLevel.Warn => Tone.Warning,
+                _ => Tone.Info,
+            };
+            EnqueueToast(msg, tone);
         }
 
         return Task.CompletedTask;
@@ -760,50 +946,335 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
         await RefreshServersAsync();
     }
 
-    private Task OnStatisticsUpdatedAsync(ServerSpeedItem item)
+    private void StartLiveTelemetryLoop()
     {
-        _lastSpeedStats = item;
-        var totalProxyKb = Math.Max(0f, item.ProxyDown + item.ProxyUp);
-        if (_sparkCount < _sparkRing.Length)
+        CancelAndDispose(ref _telemetryCts);
+        var cts = new CancellationTokenSource();
+        _telemetryCts = cts;
+        _ = RunLiveTelemetryLoopAsync(cts.Token);
+    }
+
+    private void ResetTelemetryBaseline()
+    {
+        lock (_telemetryLock)
         {
-            _sparkRing[_sparkCount++] = totalProxyKb;
+            _hasXrayBaseline = false;
+            _prevXrayProxyUpBytes = 0;
+            _prevXrayProxyDownBytes = 0;
+            _prevXrayDirectUpBytes = 0;
+            _prevXrayDirectDownBytes = 0;
+            _lastProxyDownBps = 0;
+            _lastProxyUpBps = 0;
+            _lastDirectDownBps = 0;
+            _lastDirectUpBps = 0;
         }
-        else
+    }
+
+    private async Task RunLiveTelemetryLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        ClientWebSocket? ws = null;
+        var wsBuffer = new byte[2048];
+        var lastWsPort = -1;
+
+        try
         {
-            Array.Copy(_sparkRing, 1, _sparkRing, 0, _sparkRing.Length - 1);
-            _sparkRing[^1] = totalProxyKb;
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                if (_disposed || ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                long proxyDownBps = 0, proxyUpBps = 0, directDownBps = 0, directUpBps = 0;
+
+                if (IsReloading)
+                {
+                    RecordTelemetryTick(0, 0, 0, 0);
+                    continue;
+                }
+
+                if (IsXrayMainCore(_mainCoreType))
+                {
+                    DisposeWebSocket(ref ws);
+                    (proxyDownBps, proxyUpBps, directDownBps, directUpBps) = await PollXrayMetricsBpsAsync(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    var port = AppManager.Instance.StatePort2;
+                    if (ws is null || ws.State != WebSocketState.Open || lastWsPort != port)
+                    {
+                        DisposeWebSocket(ref ws);
+                        try
+                        {
+                            ws = new ClientWebSocket();
+                            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            connectCts.CancelAfter(800);
+                            await ws.ConnectAsync(new Uri($"ws://{Global.Loopback}:{port}/traffic"), connectCts.Token).ConfigureAwait(false);
+                            lastWsPort = port;
+                        }
+                        catch
+                        {
+                            DisposeWebSocket(ref ws);
+                        }
+                    }
+
+                    if (ws is { State: WebSocketState.Open })
+                    {
+                        try
+                        {
+                            using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            recvCts.CancelAfter(900);
+                            var res = await ws.ReceiveAsync(new ArraySegment<byte>(wsBuffer), recvCts.Token).ConfigureAwait(false);
+                            if (res.MessageType == WebSocketMessageType.Close)
+                            {
+                                DisposeWebSocket(ref ws);
+                            }
+                            else
+                            {
+                                using var ms = new MemoryStream();
+                                ms.Write(wsBuffer, 0, res.Count);
+                                while (!res.EndOfMessage)
+                                {
+                                    res = await ws.ReceiveAsync(new ArraySegment<byte>(wsBuffer), recvCts.Token).ConfigureAwait(false);
+                                    ms.Write(wsBuffer, 0, res.Count);
+                                }
+
+                                var json = Encoding.UTF8.GetString(ms.ToArray());
+                                var traffic = JsonUtils.Deserialize<TrafficItem>(json);
+                                if (traffic is not null)
+                                {
+                                    proxyUpBps = (long)Math.Min(traffic.Up, (ulong)long.MaxValue);
+                                    proxyDownBps = (long)Math.Min(traffic.Down, (ulong)long.MaxValue);
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            // Keep websocket open; emit 0 B/s for this idle tick.
+                        }
+                        catch
+                        {
+                            DisposeWebSocket(ref ws);
+                        }
+                    }
+                }
+
+                RecordTelemetryTick(proxyDownBps, proxyUpBps, directDownBps, directUpBps);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            DisposeWebSocket(ref ws);
+        }
+    }
+
+    private static void DisposeWebSocket(ref ClientWebSocket? ws)
+    {
+        if (ws is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ws.Dispose();
+        }
+        catch
+        {
+        }
+
+        ws = null;
+    }
+
+    private async Task<(long ProxyDown, long ProxyUp, long DirectDown, long DirectUp)> PollXrayMetricsBpsAsync(CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{Global.HttpProtocol}{Global.Loopback}:{AppManager.Instance.StatePort}/debug/vars";
+            using var httpClient = HttpClientHelper.Instance.GetHttpClient(false);
+            httpClient.Timeout = TimeSpan.FromMilliseconds(900);
+            var raw = await httpClient.GetStringAsync(url, ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("stats", out var statsEl) ||
+                !statsEl.TryGetProperty("outbound", out var outboundEl) ||
+                outboundEl.ValueKind != JsonValueKind.Object)
+            {
+                return (0, 0, 0, 0);
+            }
+
+            long proxyUp = 0, proxyDown = 0, directUp = 0, directDown = 0;
+            foreach (var prop in outboundEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                long up = 0, down = 0;
+                if (prop.Value.TryGetProperty("uplink", out var upEl) && upEl.TryGetInt64(out var u))
+                {
+                    up = u;
+                }
+
+                if (prop.Value.TryGetProperty("downlink", out var downEl) && downEl.TryGetInt64(out var d))
+                {
+                    down = d;
+                }
+
+                var key = prop.Name;
+                if (key.StartsWith(Global.ProxyTag, StringComparison.Ordinal))
+                {
+                    proxyUp += up;
+                    proxyDown += down;
+                }
+                else if (string.Equals(key, Global.DirectTag, StringComparison.Ordinal))
+                {
+                    directUp += up;
+                    directDown += down;
+                }
+            }
+
+            lock (_telemetryLock)
+            {
+                if (!_hasXrayBaseline || proxyDown < _prevXrayProxyDownBytes || proxyUp < _prevXrayProxyUpBytes ||
+                    directDown < _prevXrayDirectDownBytes || directUp < _prevXrayDirectUpBytes)
+                {
+                    _hasXrayBaseline = true;
+                    _prevXrayProxyUpBytes = proxyUp;
+                    _prevXrayProxyDownBytes = proxyDown;
+                    _prevXrayDirectUpBytes = directUp;
+                    _prevXrayDirectDownBytes = directDown;
+                    return (0, 0, 0, 0);
+                }
+
+                var dProxyDown = Math.Max(0L, proxyDown - _prevXrayProxyDownBytes);
+                var dProxyUp = Math.Max(0L, proxyUp - _prevXrayProxyUpBytes);
+                var dDirectDown = Math.Max(0L, directDown - _prevXrayDirectDownBytes);
+                var dDirectUp = Math.Max(0L, directUp - _prevXrayDirectUpBytes);
+
+                _prevXrayProxyUpBytes = proxyUp;
+                _prevXrayProxyDownBytes = proxyDown;
+                _prevXrayDirectUpBytes = directUp;
+                _prevXrayDirectDownBytes = directDown;
+
+                return (dProxyDown, dProxyUp, dDirectDown, dDirectUp);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return (0, 0, 0, 0);
+        }
+    }
+
+    private void RecordTelemetryTick(long proxyDownBps, long proxyUpBps, long directDownBps, long directUpBps)
+    {
+        lock (_telemetryLock)
+        {
+            _lastProxyDownBps = Math.Max(0L, proxyDownBps);
+            _lastProxyUpBps = Math.Max(0L, proxyUpBps);
+            _lastDirectDownBps = Math.Max(0L, directDownBps);
+            _lastDirectUpBps = Math.Max(0L, directUpBps);
+
+            var downKb = _lastProxyDownBps / 1024f;
+            var upKb = _lastProxyUpBps / 1024f;
+            var totalKb = downKb + upKb;
+
+            if (_sparkCount < SparkCapacity)
+            {
+                _sparkRing[_sparkCount++] = totalKb;
+            }
+            else
+            {
+                Array.Copy(_sparkRing, 1, _sparkRing, 0, SparkCapacity - 1);
+                _sparkRing[^1] = totalKb;
+            }
+
+            if (_historyCount < HistoryCapacity)
+            {
+                _downHistoryRing[_historyCount] = downKb;
+                _upHistoryRing[_historyCount] = upKb;
+                _historyCount++;
+            }
+            else
+            {
+                Array.Copy(_downHistoryRing, 1, _downHistoryRing, 0, HistoryCapacity - 1);
+                Array.Copy(_upHistoryRing, 1, _upHistoryRing, 0, HistoryCapacity - 1);
+                _downHistoryRing[^1] = downKb;
+                _upHistoryRing[^1] = upKb;
+            }
         }
 
         Interlocked.Increment(ref _speedSampleSeq);
-        UpdateSpeedHeaderSnapshot(item);
+        UpdateSpeedHeaderSnapshot();
         SignalUiUpdate();
-        return Task.CompletedTask;
     }
 
-    private void UpdateSpeedHeaderSnapshot(ServerSpeedItem? stats = null)
+    private static bool IsXrayMainCore(ECoreType coreType)
+        => coreType is ECoreType.Xray or ECoreType.v2fly or ECoreType.v2fly_v5;
+
+    private string FormatRunningCoreName()
     {
-        var effective = stats ?? _lastSpeedStats;
+        if (IsXrayMainCore(_mainCoreType))
+        {
+            return _hasTunPreService ? "Xray + sing-box (TUN)" : "Xray";
+        }
+
+        return _mainCoreType switch
+        {
+            ECoreType.sing_box => "sing-box",
+            ECoreType.mihomo => "Mihomo",
+            _ => AppManager.Instance.IsRunningCore(ECoreType.sing_box) ? "sing-box" : "Xray",
+        };
+    }
+
+    private void UpdateSpeedHeaderSnapshot()
+    {
         var active = Servers.FirstOrDefault(s => s.IsActive);
         var socksPort = AppManager.Instance.GetLocalPort(EInboundProtocol.socks);
         var routingId = Routings.FirstOrDefault(r => r.IsActive)?.Id ?? string.Empty;
-        var samples = new float[_sparkCount];
-        Array.Copy(_sparkRing, samples, _sparkCount);
-        var runningCoreName = AppManager.Instance.IsRunningCore(ECoreType.sing_box) ? "sing-box" : "Xray";
+
+        long proxyDown, proxyUp, directDown, directUp;
+        float[] spark, downHist, upHist;
+        lock (_telemetryLock)
+        {
+            proxyDown = _lastProxyDownBps;
+            proxyUp = _lastProxyUpBps;
+            directDown = _lastDirectDownBps;
+            directUp = _lastDirectUpBps;
+
+            spark = new float[_sparkCount];
+            Array.Copy(_sparkRing, spark, _sparkCount);
+
+            downHist = new float[_historyCount];
+            upHist = new float[_historyCount];
+            Array.Copy(_downHistoryRing, downHist, _historyCount);
+            Array.Copy(_upHistoryRing, upHist, _historyCount);
+        }
 
         Speed = new LiveSpeedSnapshot(
-            ProxyDownBps: Math.Max(0L, effective?.ProxyDown ?? 0) * 1024L,
-            ProxyUpBps: Math.Max(0L, effective?.ProxyUp ?? 0) * 1024L,
-            DirectDownBps: Math.Max(0L, effective?.DirectDown ?? 0) * 1024L,
-            DirectUpBps: Math.Max(0L, effective?.DirectUp ?? 0) * 1024L,
-            SparkSamples: samples,
+            ProxyDownBps: proxyDown,
+            ProxyUpBps: proxyUp,
+            DirectDownBps: directDown,
+            DirectUpBps: directUp,
+            SparkSamples: spark,
             InboundSummary: $"Mixed :{socksPort}",
-            ActiveServerSummary: active is null ? "No active server" : $"[{active.ConfigType}] {active.Remarks}",
+            ActiveServerSummary: active is null ? "No active server" : $"[{active.ConfigType}] {DisplayServerLabel(active)}",
             ActiveLatencyMs: active?.DelayMs ?? 0,
             TunEnabled: _config.TunModeItem.EnableTun,
             SysProxyType: _config.SystemProxyItem.SysProxyType,
             ActiveRoutingId: routingId,
             SampleSequence: Interlocked.Read(ref _speedSampleSeq),
-            RunningCoreName: runningCoreName);
+            RunningCoreName: FormatRunningCoreName(),
+            DownHistoryKbps: downHist,
+            UpHistoryKbps: upHist);
     }
 
     private void EnsureFallbackProxyGroups()
@@ -817,7 +1288,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
     private void BuildFallbackProxyGroups()
     {
         var active = Servers.FirstOrDefault(s => s.IsActive);
-        var coreName = AppManager.Instance.IsRunningCore(ECoreType.sing_box) ? "sing-box" : "Xray";
+        var coreName = FormatRunningCoreName();
         if (Servers.Count == 0)
         {
             ProxyGroups = [];
@@ -825,7 +1296,7 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
         }
 
         var nodes = Servers.Select(s => new ProxyNodeSnapshot(
-            s.Remarks,
+            DisplayServerLabel(s),
             s.ConfigType.ToString(),
             s.DelayMs,
             s.IsActive,
@@ -835,12 +1306,15 @@ public sealed class ServiceLibBackendBridge : IBackendBridge
         [
             new ProxyGroupSnapshot(
                 $"Active Core Nodes ({coreName})",
-                $"{coreName} Core",
-                active?.Remarks,
+                coreName,
+                active is null ? null : DisplayServerLabel(active),
                 nodes,
                 IsClashGroup: false)
         ];
     }
+
+    private static string DisplayServerLabel(ServerRowSnapshot s)
+        => string.IsNullOrWhiteSpace(s.Remarks) ? $"{s.Address}:{s.Port}" : s.Remarks;
 
     private void TriggerAutoPingActiveServer(string indexId)
     {

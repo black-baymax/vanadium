@@ -1,6 +1,6 @@
-using System.Globalization;
-using System.Text;
+extern alias EmojiTextLib;
 using CuiSharp;
+using UnicodeEmoji = EmojiTextLib::EmojiText.Emoji;
 
 namespace Vanadium.App.Components;
 
@@ -16,31 +16,7 @@ public static class EmojiText
     public readonly record struct TextSegment(SegmentKind Kind, string Text, string? FlagCode = null);
 
     public static bool ContainsEmoji(string? text)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return false;
-        }
-
-        for (var i = 0; i < text.Length; i++)
-        {
-            var c = text[i];
-            if (char.IsSurrogate(c) || c >= '\u2000')
-            {
-                if (char.IsHighSurrogate(c))
-                {
-                    return true;
-                }
-
-                if (IsEmojiCodePoint(c) || c == '\uFE0F' || c == '\u200D' || c == '\u20E3')
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+        => !string.IsNullOrEmpty(text) && UnicodeEmoji.HasEmoji(text);
 
     public static IReadOnlyList<TextSegment> Parse(string? text)
     {
@@ -50,29 +26,32 @@ public static class EmojiText
         }
 
         var segments = new List<TextSegment>();
-        var textRun = new StringBuilder();
-        var enumerator = StringInfo.GetTextElementEnumerator(text);
+        var cursor = 0;
 
-        while (enumerator.MoveNext())
+        foreach (var match in UnicodeEmoji.EnumerateMatches(text))
         {
-            var cluster = enumerator.GetTextElement();
-            if (TryGetFlagCode(cluster, out var flagCode))
+            if (match.Index > cursor)
             {
-                FlushText(segments, textRun);
-                segments.Add(new TextSegment(SegmentKind.Flag, cluster, flagCode));
+                segments.Add(new TextSegment(SegmentKind.Text, text[cursor..match.Index]));
             }
-            else if (IsEmojiCluster(cluster))
+
+            if (TryGetFlagCode(match.Value, out var flagCode))
             {
-                FlushText(segments, textRun);
-                segments.Add(new TextSegment(SegmentKind.Emoji, cluster));
+                segments.Add(new TextSegment(SegmentKind.Flag, match.Value, flagCode));
             }
             else
             {
-                textRun.Append(cluster);
+                segments.Add(new TextSegment(SegmentKind.Emoji, match.Value));
             }
+
+            cursor = match.Index + match.Length;
         }
 
-        FlushText(segments, textRun);
+        if (cursor < text.Length)
+        {
+            segments.Add(new TextSegment(SegmentKind.Text, text[cursor..]));
+        }
+
         return segments;
     }
 
@@ -169,15 +148,71 @@ public static class EmojiText
         }
     }
 
-    private static void FlushText(List<TextSegment> segments, StringBuilder textRun)
+    /// <summary>
+    /// Draws mixed text and emoji directly using low-level draw commands (used by floating overlays such as toasts).
+    /// </summary>
+    public static void DrawAt(Ui ui, string? text, float x, float y, float maxWidth, Color color, float size, Font font = Font.Body)
     {
-        if (textRun.Length == 0)
+        if (string.IsNullOrEmpty(text))
         {
             return;
         }
 
-        segments.Add(new TextSegment(SegmentKind.Text, textRun.ToString()));
-        textRun.Clear();
+        if (!ContainsEmoji(text))
+        {
+            using (ui.Clip(new RectF(x, y - 2f, maxWidth, size + 8f)))
+            {
+                ui.DrawText(text, x, y, color, size, font);
+            }
+
+            return;
+        }
+
+        var segments = Parse(text);
+        var emojiSize = size + 1.5f;
+        var cursorX = x;
+        var limitX = x + maxWidth;
+
+        using (ui.Clip(new RectF(x, y - 2f, maxWidth, emojiSize + 8f)))
+        {
+            foreach (var seg in segments)
+            {
+                if (cursorX >= limitX)
+                {
+                    break;
+                }
+
+                if (seg.Kind == SegmentKind.Text)
+                {
+                    if (!string.IsNullOrEmpty(seg.Text))
+                    {
+                        ui.DrawText(seg.Text, cursorX, y, color, size, font);
+                        cursorX += ui.MeasureText(seg.Text, size, font).Width;
+                    }
+                }
+                else if (ui.EmojiSupported(seg.Text))
+                {
+                    var emojiY = y + ((size - emojiSize) * 0.5f) + 1f;
+                    ui.DrawEmoji(seg.Text, new RectF(cursorX, emojiY, emojiSize, emojiSize));
+                    cursorX += emojiSize + 2f;
+                }
+                else if (seg.Kind == SegmentKind.Flag && !string.IsNullOrEmpty(seg.FlagCode))
+                {
+                    var accent = CountryBadge.GetAccentColor(seg.FlagCode);
+                    var pillW = 20f;
+                    var pillH = size + 1f;
+                    var pillRect = new RectF(cursorX, y, pillW, pillH);
+                    ui.DrawRect(pillRect, new Color(accent.R, accent.G, accent.B, 34), new Color(accent.R, accent.G, accent.B, 90), 1f, 3f);
+                    ui.DrawText(seg.FlagCode, cursorX + 3.5f, y + 1f, accent, 9.5f, Font.Mono);
+                    cursorX += pillW + 3f;
+                }
+                else
+                {
+                    ui.DrawText(seg.Text, cursorX, y, color, size, font);
+                    cursorX += ui.MeasureText(seg.Text, size, font).Width;
+                }
+            }
+        }
     }
 
     private static bool TryGetFlagCode(string cluster, out string code)
@@ -200,35 +235,4 @@ public static class EmojiText
 
         return false;
     }
-
-    private static bool IsEmojiCluster(string cluster)
-    {
-        for (var i = 0; i < cluster.Length; i++)
-        {
-            var cp = char.ConvertToUtf32(cluster, i);
-            if (char.IsSurrogatePair(cluster, i))
-            {
-                i++;
-            }
-
-            if (cp is 0xFE0F or 0x200D or 0x20E3 || IsEmojiCodePoint(cp))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsEmojiCodePoint(int cp)
-        => cp is (>= 0x1F300 and <= 0x1FAFF)
-            or (>= 0x1F000 and <= 0x1F02F)
-            or (>= 0x1F0A0 and <= 0x1F0FF)
-            or (>= 0x2600 and <= 0x27BF)
-            or (>= 0x231A and <= 0x23FF)
-            or (>= 0x2B05 and <= 0x2B55)
-            or 0x3030
-            or 0x303D
-            or 0x3297
-            or 0x3299;
 }

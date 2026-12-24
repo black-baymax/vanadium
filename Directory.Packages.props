@@ -9,6 +9,7 @@
     <!-- UI & Versioning -->
     <PackageVersion Include="CuiSharp" Version="0.6.0-preview.8" />
     <PackageVersion Include="CuiSharp.Testing" Version="0.6.0-preview.8" />
+    <PackageVersion Include="EmojiText.Net" Version="0.2.0" />
     <PackageVersion Include="MinVer" Version="8.0.0" />
 
     <!-- ServiceLib & Backend Dependencies (from 2dust/v2rayN) -->

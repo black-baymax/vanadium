@@ -121,10 +121,14 @@ public sealed class ConnectionsWorkspace
 
         if (rows.Count == 0)
         {
-            var isXray = string.Equals(bridge.Speed.RunningCoreName, "Xray", StringComparison.OrdinalIgnoreCase);
-            var hint = isXray
-                ? "Xray core does not expose a per-socket Clash API. Enable TUN (sing-box) for live socket list, or monitor Proxy throughput in Proxy Groups & Telemetry."
-                : "No active connections reported. Traffic appears here automatically or click Refresh.";
+            var coreName = bridge.Speed.RunningCoreName;
+            var isDualCore = coreName.Contains("Xray +", StringComparison.OrdinalIgnoreCase);
+            var isXray = string.Equals(coreName, "Xray", StringComparison.OrdinalIgnoreCase);
+            var hint = isDualCore
+                ? "Dual-core mode active: System Proxy traffic goes directly through Xray and is counted in throughput telemetry above. Only TUN-captured sockets appear in Live Connections."
+                : isXray
+                    ? "Xray core does not expose a per-socket Clash API. Enable TUN (sing-box) for live socket list, or monitor Proxy throughput in Proxy Groups & Telemetry."
+                    : "No active connections reported. Traffic appears here automatically or click Refresh.";
 
             using (ui.Column(new Box { Width = Size.Fill, Height = Size.Fill, Align = Align.Center, Justify = Justify.Center, Gap = 10 }))
             {
@@ -197,12 +201,15 @@ public sealed class ConnectionsWorkspace
     private void DrawProxiesAndTelemetryTab(Ui ui, IBackendBridge bridge)
     {
         var speed = bridge.Speed;
-        var count = Math.Max(1, _sampleCount);
+        var hasBackendHistory = speed.DownHistoryKbps is { Length: > 0 } && speed.UpHistoryKbps is { Length: > 0 };
+        var downSource = hasBackendHistory ? speed.DownHistoryKbps! : _downHistory;
+        var upSource = hasBackendHistory ? speed.UpHistoryKbps! : _upHistory;
+        var count = Math.Clamp(hasBackendHistory ? Math.Min(downSource.Length, upSource.Length) : _sampleCount, 1, 60);
         var peakKb = 0f;
         for (var i = 0; i < count; i++)
         {
-            if (_downHistory[i] > peakKb) peakKb = _downHistory[i];
-            if (_upHistory[i] > peakKb) peakKb = _upHistory[i];
+            if (downSource[i] > peakKb) peakKb = downSource[i];
+            if (upSource[i] > peakKb) peakKb = upSource[i];
         }
 
         using (ui.Scroll(new ScrollOpts { Id = "proxies-scroll", Width = Size.Fill, Height = Size.Fill, Gap = 12 }))
@@ -243,7 +250,7 @@ public sealed class ConnectionsWorkspace
 
                 ui.Canvas("live-speed-chart", Size.Fill, Size.Px(170), (paint, rect) =>
                 {
-                    DrawGradientThroughputChart(paint, rect, count, peakKb);
+                    DrawGradientThroughputChart(paint, rect, downSource, upSource, count, peakKb);
                 });
             }
 
@@ -342,7 +349,10 @@ public sealed class ConnectionsWorkspace
 
                                     using (ui.Box(new Box { Width = Size.Fill, Clip = true }))
                                     {
-                                        EmojiText.Draw(ui, node.Name, new TextOpts
+                                        var displayName = string.IsNullOrWhiteSpace(node.Name)
+                                            ? (string.IsNullOrWhiteSpace(node.Type) ? "Node" : node.Type)
+                                            : node.Name;
+                                        EmojiText.Draw(ui, displayName, new TextOpts
                                         {
                                             Font = Font.Medium,
                                             Size = 12f,
@@ -408,9 +418,9 @@ public sealed class ConnectionsWorkspace
         }
     }
 
-    private void DrawGradientThroughputChart(Ui paint, RectF rect, int sampleCount, float peakKb)
+    private void DrawGradientThroughputChart(Ui paint, RectF rect, float[] downSource, float[] upSource, int sampleCount, float peakKb)
     {
-        const float leftPad = 60f;
+        const float leftPad = 64f;
         const float rightPad = 8f;
         const float topPad = 10f;
         const float bottomPad = 10f;
@@ -421,7 +431,7 @@ public sealed class ConnectionsWorkspace
         var plotH = MathF.Max(24f, rect.H - topPad - bottomPad);
         var baselineY = plotY + plotH;
 
-        var maxVal = MathF.Max(10f, peakKb * 1.15f);
+        var maxVal = ComputeNiceMaxKb(peakKb);
         var gridColor = paint.ColorOf(Color.FromToken(Token.BorderSubtle));
         var mutedColor = paint.ColorOf(Color.TextMuted);
         var downColor = paint.ColorOf(Color.Accent);
@@ -435,27 +445,37 @@ public sealed class ConnectionsWorkspace
             paint.DrawText(TrafficFormat.FormatKbRate(maxVal * frac), rect.X + 2f, y - 6f, mutedColor, 10f, Font.Mono);
         }
 
-        var n = Math.Clamp(sampleCount, 1, _downHistory.Length);
-        var pointCount = Math.Clamp(Math.Max(2, n), 2, _downPts.Length);
-        var downSpan = _downPts.AsSpan(0, pointCount);
-        var upSpan = _upPts.AsSpan(0, pointCount);
+        // Right-aligned 60-sample timeline so new samples enter cleanly on the right without stretching jitter.
+        var totalSlots = _downPts.Length;
+        var n = Math.Clamp(sampleCount, 1, Math.Min(totalSlots, Math.Min(downSource.Length, upSource.Length)));
+        var padLeftSlots = totalSlots - n;
+        var downSpan = _downPts.AsSpan(0, totalSlots);
+        var upSpan = _upPts.AsSpan(0, totalSlots);
 
-        for (var i = 0; i < pointCount; i++)
+        for (var i = 0; i < totalSlots; i++)
         {
-            var srcIdx = n <= 1 ? 0 : i;
-            var t = i / (float)(pointCount - 1);
+            var t = i / (float)(totalSlots - 1);
             var x = plotX + (t * plotW);
-            var yDown = baselineY - (Math.Clamp(_downHistory[srcIdx] / maxVal, 0f, 1f) * plotH);
-            var yUp = baselineY - (Math.Clamp(_upHistory[srcIdx] / maxVal, 0f, 1f) * plotH);
+            var downVal = 0f;
+            var upVal = 0f;
+            if (i >= padLeftSlots)
+            {
+                var srcIdx = i - padLeftSlots;
+                downVal = downSource[srcIdx];
+                upVal = upSource[srcIdx];
+            }
+
+            var yDown = baselineY - (Math.Clamp(downVal / maxVal, 0f, 1f) * plotH);
+            var yUp = baselineY - (Math.Clamp(upVal / maxVal, 0f, 1f) * plotH);
             downSpan[i] = (x, yDown);
             upSpan[i] = (x, yUp);
         }
 
-        const int strips = 72;
+        const int strips = 96;
         var stripW = (plotW / strips) + 0.75f;
-        var downTop = new Color(downColor.R, downColor.G, downColor.B, 96);
+        var downTop = new Color(downColor.R, downColor.G, downColor.B, 92);
         var downBottom = new Color(downColor.R, downColor.G, downColor.B, 4);
-        var upTop = new Color(upColor.R, upColor.G, upColor.B, 64);
+        var upTop = new Color(upColor.R, upColor.G, upColor.B, 60);
         var upBottom = new Color(upColor.R, upColor.G, upColor.B, 2);
 
         for (var s = 0; s < strips; s++)
@@ -483,6 +503,26 @@ public sealed class ConnectionsWorkspace
         var lastDown = downSpan[^1];
         paint.DrawCircle(lastUp.X, lastUp.Y, 3f, upColor);
         paint.DrawCircle(lastDown.X, lastDown.Y, 3.5f, downColor);
+    }
+
+    private static float ComputeNiceMaxKb(float peakKb)
+    {
+        if (peakKb <= 12f)
+        {
+            return 12f;
+        }
+
+        var target = peakKb * 1.15f;
+        var mag = MathF.Pow(10f, MathF.Floor(MathF.Log10(target)));
+        var norm = target / mag;
+        var nice = norm switch
+        {
+            <= 1.5f => 1.5f,
+            <= 3f => 3f,
+            <= 6f => 6f,
+            _ => 10f,
+        };
+        return MathF.Ceiling((nice * mag) / 3f) * 3f;
     }
 
     private static float SamplePolylineY(ReadOnlySpan<(float X, float Y)> pts, float t)

@@ -73,7 +73,7 @@ public sealed class QrShareDialog
         return (size, rgba);
     }
 
-    public void Draw(Ui ui)
+    public void Draw(Ui ui, Vanadium.App.Shell.ShellToastQueue? toasts = null)
     {
         if (!_open)
         {
@@ -120,7 +120,14 @@ public sealed class QrShareDialog
             if (ui.Button("Copy URI", new ButtonOpts { Icon = Icons.Copy, Variant = ButtonVariant.Primary }))
             {
                 ui.SetClipboard(_uri);
-                ui.Toast("Share URI copied", new ToastOpts { Tone = Tone.Success });
+                if (toasts is not null)
+                {
+                    toasts.Enqueue("Share URI copied", Tone.Success);
+                }
+                else
+                {
+                    ui.Toast("Share URI copied", new ToastOpts { Tone = Tone.Success });
+                }
             }
 
             if (ui.Button("Close", new ButtonOpts { Variant = ButtonVariant.Outline }))

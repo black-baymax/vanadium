@@ -4,6 +4,12 @@ namespace Vanadium.App.Theme;
 
 public sealed class FontBootstrap
 {
+    public const string EmbeddedEmojiResourceName = "Vanadium.App.Assets.Twemoji.Mozilla.ttf";
+
+    private static readonly byte[]? EmbeddedEmojiBytes = LoadEmbeddedEmojiFontBytes();
+
+    public static bool HasEmbeddedEmojiFont => EmbeddedEmojiBytes is { Length: > 0 };
+
     private struct FontInitState
     {
         public byte EmojiLoaded;
@@ -16,7 +22,16 @@ public sealed class FontBootstrap
         if (state.EmojiLoaded == 0)
         {
             state.EmojiLoaded = 1;
-            ui.EmojiFontLoadSystem();
+            var loaded = false;
+            if (EmbeddedEmojiBytes is { Length: > 0 })
+            {
+                loaded = ui.EmojiFontLoadMemory(EmbeddedEmojiBytes, copy: true);
+            }
+
+            if (!loaded)
+            {
+                ui.EmojiFontLoadSystem();
+            }
         }
 
         var fallbackCount = ui.UseSystemFontFallbacks();
@@ -25,5 +40,19 @@ public sealed class FontBootstrap
             state.LastFallbackCount = fallbackCount;
             ui.RequestRedraw();
         }
+    }
+
+    public static byte[]? LoadEmbeddedEmojiFontBytes()
+    {
+        var asm = typeof(FontBootstrap).Assembly;
+        using var stream = asm.GetManifestResourceStream(EmbeddedEmojiResourceName);
+        if (stream is null)
+        {
+            return null;
+        }
+
+        using var ms = new MemoryStream((int)(stream.CanSeek ? stream.Length : 0));
+        stream.CopyTo(ms);
+        return ms.ToArray();
     }
 }

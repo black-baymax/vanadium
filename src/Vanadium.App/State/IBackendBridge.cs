@@ -24,6 +24,7 @@ public interface IBackendBridge : IDisposable
     event Action<string, string>? ShareQrRequested;
     event Action<SubItem>? EditSubscriptionRequested;
     event Action<RoutingItem, RulesItem?>? EditRoutingRuleRequested;
+    event Action<RoutingItem, bool>? EditRoutingProfileRequested;
     event Action? OpenUpdateSheetRequested;
 
     Task InitializeAsync();

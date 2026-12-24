@@ -18,6 +18,9 @@ public sealed class ServersWorkspace
     private string? _anchorId;
     private int _sortIndex;
     private string? _pendingClipboardCopy;
+    private bool _confirmDeleteOpen;
+    private List<string> _pendingDeleteIds = [];
+    private string _pendingDeleteSummary = string.Empty;
 
     public IReadOnlyCollection<string> SelectedIds => _selectedIds;
     public int SortIndex { get => _sortIndex; set => _sortIndex = value; }
@@ -109,7 +112,11 @@ public sealed class ServersWorkspace
                 logs.DrawMiniDrawer(ui, shell, bridge);
             }
         }
+
+        DrawDeleteConfirmDialog(ui, bridge);
     }
+
+    public bool IsConfirmDialogOpen => _confirmDeleteOpen;
 
     public void HandleRowClick(string id, IReadOnlyList<ServerRowSnapshot> visibleRows, Mods mods)
     {
@@ -192,9 +199,16 @@ public sealed class ServersWorkspace
             return;
         }
 
-        if (!shell.IsOverlayOpen && ui.KeyPressed(Key.Escape) && _selectedIds.Count > 0)
+        if (!shell.IsOverlayOpen && !_confirmDeleteOpen && _selectedIds.Count > 0)
         {
-            ClearSelection();
+            if (ui.KeyPressed(Key.Escape))
+            {
+                ClearSelection();
+            }
+            else if (ui.KeyPressed(Key.Delete) || ui.Shortcut(Mods.Primary, Key.Backspace))
+            {
+                RequestDelete(_selectedIds.ToList(), bridge);
+            }
         }
 
         if (ui.Shortcut(Mods.Primary, Key.V))
@@ -226,6 +240,17 @@ public sealed class ServersWorkspace
             if (_selectedIds.Count > 0)
             {
                 ui.Badge($"{_selectedIds.Count} selected", new BadgeOpts { Tone = Tone.Accent, Size = ControlSize.Sm });
+                if (ui.Button("Delete", new ButtonOpts
+                {
+                    Icon = Icons.Trash2,
+                    Size = ControlSize.Sm,
+                    Variant = ButtonVariant.Danger,
+                    Tooltip = "Delete selected server(s) (Del)",
+                }))
+                {
+                    RequestDelete(_selectedIds.ToList(), bridge);
+                }
+
                 if (ui.Button("Clear", new ButtonOpts { Icon = Icons.X, Size = ControlSize.Sm, Variant = ButtonVariant.Ghost, Tooltip = "Clear selection (Esc)" }))
                 {
                     ClearSelection();
@@ -311,7 +336,7 @@ public sealed class ServersWorkspace
             ui.Text("Protocol", new TextOpts { Width = Size.Px(105), Size = 11f, Font = Font.Medium, Color = Color.TextMuted });
             ui.Text("Latency", new TextOpts { Width = Size.Px(90), Size = 11f, Font = Font.Medium, Color = Color.TextMuted });
             ui.Text("Traffic / Speed", new TextOpts { Width = Size.Px(120), Size = 11f, Font = Font.Medium, Color = Color.TextMuted });
-            ui.Text("Action", new TextOpts { Width = Size.Px(148), Size = 11f, Font = Font.Medium, Color = Color.TextMuted, Align = TextAlign.Right });
+            ui.Text("Action", new TextOpts { Width = Size.Px(176), Size = 11f, Font = Font.Medium, Color = Color.TextMuted, Align = TextAlign.Right });
         }
 
         using (ui.VirtualList("servers-vl", rows.Count, rowHeight: 54f, Size.Fill, out var first, out var last))
@@ -437,7 +462,7 @@ public sealed class ServersWorkspace
                 }
             }
 
-            using (ui.Row(new Box { Width = Size.Px(148), Gap = 4, Justify = Justify.End, Align = Align.Center }))
+            using (ui.Row(new Box { Width = Size.Px(176), Gap = 4, Justify = Justify.End, Align = Align.Center }))
             {
                 if (ui.IconButton(Icons.Pencil, new ButtonOpts
                 {
@@ -457,6 +482,16 @@ public sealed class ServersWorkspace
                 }))
                 {
                     _ = OpenShareQrAsync(bridge, row);
+                }
+
+                if (ui.IconButton(Icons.Trash2, new ButtonOpts
+                {
+                    Size = ControlSize.Sm,
+                    Variant = ButtonVariant.Ghost,
+                    Tooltip = "Delete profile",
+                }))
+                {
+                    RequestDelete([row.IndexId], bridge);
                 }
 
                 if (ui.Button("Connect", new ButtonOpts
@@ -559,6 +594,11 @@ public sealed class ServersWorkspace
                                     _ = OpenShareQrAsync(bridge, row);
                                 }
 
+                                if (cardUi.IconButton(Icons.Trash2, new ButtonOpts { Size = ControlSize.Sm, Variant = ButtonVariant.Ghost, Tooltip = "Delete profile" }))
+                                {
+                                    RequestDelete([row.IndexId], bridge);
+                                }
+
                                 if (cardUi.Button("Connect", new ButtonOpts
                                 {
                                     Size = ControlSize.Sm,
@@ -639,10 +679,92 @@ public sealed class ServersWorkspace
                 _ = bridge.DuplicateServersAsync([row.IndexId]);
             }
 
-            if (ui.MenuItem("Delete", new MenuItemOpts { Icon = Icons.Trash2, Danger = true }))
+            var deleteIds = _selectedIds.Contains(row.IndexId) && _selectedIds.Count > 1
+                ? _selectedIds.ToList()
+                : [row.IndexId];
+            var deleteLabel = deleteIds.Count > 1 ? $"Delete {deleteIds.Count} Selected" : "Delete";
+            if (ui.MenuItem(deleteLabel, new MenuItemOpts { Icon = Icons.Trash2, Danger = true }))
             {
-                _selectedIds.Remove(row.IndexId);
-                _ = bridge.DeleteServersAsync([row.IndexId]);
+                RequestDelete(deleteIds, bridge);
+            }
+        }
+    }
+
+    public void RequestDelete(IReadOnlyList<string> ids, IBackendBridge bridge)
+    {
+        if (ids.Count == 0)
+        {
+            return;
+        }
+
+        var distinctIds = ids.Distinct(StringComparer.Ordinal).ToList();
+        var targets = bridge.Servers.Where(s => distinctIds.Contains(s.IndexId)).ToList();
+        var includesActive = targets.Any(s => s.IsActive);
+
+        if (distinctIds.Count > 1 || includesActive)
+        {
+            _pendingDeleteIds = distinctIds;
+            _pendingDeleteSummary = distinctIds.Count == 1
+                ? $"Delete the active server \"{targets.FirstOrDefault()?.Remarks ?? distinctIds[0]}\"? The core will switch to another server or stop if none remain."
+                : includesActive
+                    ? $"Delete {distinctIds.Count} selected servers (including the currently active server)?"
+                    : $"Delete {distinctIds.Count} selected servers? This cannot be undone.";
+            _confirmDeleteOpen = true;
+            return;
+        }
+
+        ExecuteDelete(distinctIds, bridge);
+    }
+
+    private void ExecuteDelete(IReadOnlyList<string> ids, IBackendBridge bridge)
+    {
+        foreach (var id in ids)
+        {
+            _selectedIds.Remove(id);
+            if (string.Equals(_focusedId, id, StringComparison.Ordinal))
+            {
+                _focusedId = null;
+            }
+
+            if (string.Equals(_anchorId, id, StringComparison.Ordinal))
+            {
+                _anchorId = null;
+            }
+        }
+
+        _ = bridge.DeleteServersAsync(ids);
+    }
+
+    private void DrawDeleteConfirmDialog(Ui ui, IBackendBridge bridge)
+    {
+        if (!_confirmDeleteOpen)
+        {
+            return;
+        }
+
+        var title = _pendingDeleteIds.Count > 1 ? $"Delete {_pendingDeleteIds.Count} Servers?" : "Delete Active Server?";
+        using var dlg = ui.Dialog(title, ref _confirmDeleteOpen, new DialogOpts { Width = 420f });
+        if (!dlg.Open)
+        {
+            return;
+        }
+
+        ui.Text(_pendingDeleteSummary, new TextOpts { Size = 13f, Color = Color.TextSecondary });
+
+        using (ui.DialogFooter())
+        {
+            if (ui.Button("Cancel", new ButtonOpts { Variant = ButtonVariant.Outline }))
+            {
+                _confirmDeleteOpen = false;
+                _pendingDeleteIds.Clear();
+            }
+
+            if (ui.Button("Delete", new ButtonOpts { Variant = ButtonVariant.Danger, Icon = Icons.Trash2 }))
+            {
+                var ids = _pendingDeleteIds.ToList();
+                _pendingDeleteIds.Clear();
+                _confirmDeleteOpen = false;
+                ExecuteDelete(ids, bridge);
             }
         }
     }

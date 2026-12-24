@@ -37,6 +37,7 @@ public sealed class AppShell : Component
     private readonly QrShareDialog _qrShareDialog = new();
     private readonly SubEditSheet _subEditor = new();
     private readonly RoutingRuleSheet _ruleEditor = new();
+    private readonly RoutingProfileSheet _routingProfileEditor = new();
     private readonly BackupRestoreSheet _backupSheet = new();
     private Progressive<PulseTick>? _livePulse;
 
@@ -131,11 +132,12 @@ public sealed class AppShell : Component
         _backend.ShareQrRequested += _qrShareDialog.Open;
         _backend.EditSubscriptionRequested += _subEditor.Open;
         _backend.EditRoutingRuleRequested += _ruleEditor.Open;
+        _backend.EditRoutingProfileRequested += _routingProfileEditor.Open;
         _backend.OpenUpdateSheetRequested += OpenUpdates;
     }
 
     public override string Title => "Vanadium";
-    protected override bool WantsFrames => _backend.HasPendingUiWork || _backend.IsReloading;
+    protected override bool WantsFrames => _backend.HasPendingUiWork || _backend.IsReloading || _toasts.HasActiveToasts;
 
     public UiPreferences Preferences => _prefs;
     public IBackendBridge Backend => _backend;
@@ -153,6 +155,7 @@ public sealed class AppShell : Component
     public QrShareDialog QrShare => _qrShareDialog;
     public SubEditSheet SubEditor => _subEditor;
     public RoutingRuleSheet RuleEditor => _ruleEditor;
+    public RoutingProfileSheet RoutingProfileEditor => _routingProfileEditor;
     public BackupRestoreSheet BackupSheet => _backupSheet;
 
     public WorkspaceId ActiveWorkspace => _activeWorkspace;
@@ -167,6 +170,9 @@ public sealed class AppShell : Component
         _qrShareDialog.IsOpen ||
         _subEditor.IsOpen ||
         _ruleEditor.IsOpen ||
+        _routingProfileEditor.IsOpen ||
+        _serversWorkspace.IsConfirmDialogOpen ||
+        _routingWorkspace.IsConfirmDialogOpen ||
         _backupSheet.IsOpen ||
         (_windowDialog?.HasActiveOrPending ?? false);
 
@@ -330,9 +336,10 @@ public sealed class AppShell : Component
 
         DrawCommandPalette(ui);
         _serverEditor.Draw(ui, this, _backend, out _);
-        _qrShareDialog.Draw(ui);
+        _qrShareDialog.Draw(ui, _toasts);
         _subEditor.Draw(ui, _backend);
         _ruleEditor.Draw(ui, _backend);
+        _routingProfileEditor.Draw(ui, _backend);
         _backupSheet.Draw(ui, _backend);
         _updateSheetRenderer?.Invoke(ui, this);
         _windowDialog?.DrawActive(ui);
@@ -1065,6 +1072,7 @@ public sealed class AppShell : Component
             _backend.ShareQrRequested -= _qrShareDialog.Open;
             _backend.EditSubscriptionRequested -= _subEditor.Open;
             _backend.EditRoutingRuleRequested -= _ruleEditor.Open;
+            _backend.EditRoutingProfileRequested -= _routingProfileEditor.Open;
             _backend.OpenUpdateSheetRequested -= OpenUpdates;
             _logsWorkspace.Dispose();
         }

@@ -40,7 +40,15 @@ public sealed record RoutingProfileSnapshot(
     bool IsActive,
     int RuleCount,
     string DomainStrategy,
-    IReadOnlyList<RulesItem> Rules);
+    IReadOnlyList<RulesItem> Rules,
+    string DomainStrategy4Singbox = "",
+    string FinalOutboundTag = "",
+    string CustomRulesetPath4Singbox = "",
+    string Url = "",
+    int Sort = 0,
+    bool Locked = false,
+    bool Enabled = true,
+    string CustomIcon = "");
 
 public sealed record LiveSpeedSnapshot(
     long ProxyDownBps,
@@ -55,7 +63,9 @@ public sealed record LiveSpeedSnapshot(
     ESysProxyType SysProxyType,
     string ActiveRoutingId,
     long SampleSequence = 0,
-    string RunningCoreName = "Xray");
+    string RunningCoreName = "Xray",
+    float[]? DownHistoryKbps = null,
+    float[]? UpHistoryKbps = null);
 
 public sealed record ConnectionRowSnapshot(
     string Id,
