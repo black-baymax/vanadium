@@ -43,7 +43,21 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "Downloading $URL..."
 curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP_DIR/$ARCHIVE"
 
-unzip -q "$TMP_DIR/$ARCHIVE" -d "$TMP_DIR/extracted"
+mkdir -p "$TMP_DIR/extracted"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q "$TMP_DIR/$ARCHIVE" -d "$TMP_DIR/extracted"
+elif command -v 7z >/dev/null 2>&1; then
+  7z x -y -o"$TMP_DIR/extracted" "$TMP_DIR/$ARCHIVE" >/dev/null
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -m zipfile -e "$TMP_DIR/$ARCHIVE" "$TMP_DIR/extracted"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  WIN_SRC="$(cygpath -w "$TMP_DIR/$ARCHIVE" 2>/dev/null || echo "$TMP_DIR/$ARCHIVE")"
+  WIN_DST="$(cygpath -w "$TMP_DIR/extracted" 2>/dev/null || echo "$TMP_DIR/extracted")"
+  powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$WIN_SRC' -DestinationPath '$WIN_DST' -Force"
+else
+  echo "Error: no zip extractor found (tried unzip, 7z, python3, powershell.exe)" >&2
+  exit 1
+fi
 
 SRC_BIN="$(find "$TMP_DIR/extracted" -type d -name bin | head -n 1)"
 if [ -z "$SRC_BIN" ] || [ ! -d "$SRC_BIN" ]; then
