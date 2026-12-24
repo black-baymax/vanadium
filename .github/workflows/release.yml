@@ -65,15 +65,14 @@ jobs:
             platform: linux
             arch: arm64
             variant: lite
-          # Cross-publish osx-arm64 on Intel macOS runners (consistent with win-arm64 on windows-latest
-          # and linux-arm64 on ubuntu-latest) to avoid GitHub Actions macOS ARM64 runner-acquisition timeouts.
+          # Build osx-arm64 on native Apple Silicon runners (macos-15-intel timed out waiting for acquisition).
           - rid: osx-arm64
-            os: macos-15-intel
+            os: macos-15
             platform: macos
             arch: arm64
             variant: full
           - rid: osx-arm64
-            os: macos-15-intel
+            os: macos-15
             platform: macos
             arch: arm64
             variant: lite
